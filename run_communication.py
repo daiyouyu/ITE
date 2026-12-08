@@ -128,6 +128,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bandwidth-comparison', action='store_true',
                         help='比较 ASA、TopK-FedAvg、Random-ASA 和 Random-FedAvg，默认预算可传一份主干')
+    parser.add_argument('--methods', nargs='+', choices=list(BANDWIDTH_METHODS),
+                        help='指定要训练的一个或多个算法，同时启用带宽对照模式')
     parser.add_argument('--round-budget-bytes', type=int,
                         help='带宽对照的每个接收方单轮预算。默认按 K 和实际载荷计算')
     parser.add_argument('--strategy', nargs='+', choices=['nearest', 'farthest', 'random'],
@@ -145,6 +147,7 @@ def main() -> None:
     parser.add_argument('--output-root', type=Path, default=Path('result/communication'),
                         help='批次结果目录的父目录')
     args = parser.parse_args()
+    args.bandwidth_comparison = args.bandwidth_comparison or args.methods is not None
     if min(args.epochs, args.train_days, args.workers) <= 0:
         parser.error('epochs、train-days 和 workers 必须为正')
     try:
@@ -152,23 +155,24 @@ def main() -> None:
     except ValueError:
         parser.error('--train-date 必须为 YYYY-MM-DD 格式')
     if args.bandwidth_comparison and args.strategy is not None:
-        parser.error('--bandwidth-comparison 已指定四个对照组，不能与 --strategy 同用')
+        parser.error('带宽对照模式使用 --methods 选择算法，--strategy 仅用于原有 K 扫描')
     if args.round_budget_bytes is not None:
         if not args.bandwidth_comparison:
-            parser.error('--round-budget-bytes 需要与 --bandwidth-comparison 同用')
+            parser.error('--round-budget-bytes 需要与 --bandwidth-comparison 或 --methods 同用')
         if args.round_budget_bytes <= 0:
             parser.error('--round-budget-bytes 必须为正')
 
     os.chdir(Path(__file__).resolve().parent)
     seeds = list(dict.fromkeys(args.seeds if args.seeds is not None else [args.seed]))
     if args.bandwidth_comparison:
+        args.methods = list(dict.fromkeys(args.methods or BANDWIDTH_METHODS))
         args.neighbors = args.neighbors or ([3] if args.round_budget_bytes is not None else [1])
         summary_bytes, model_exchange_bytes = measure_payload_sizes(args.train_days, args.train_date)
         if args.round_budget_bytes is not None and args.round_budget_bytes < summary_bytes:
             parser.error(f'单轮预算至少需要 {summary_bytes} 字节才能交换所有候选摘要')
         budgets = {k: args.round_budget_bytes if args.round_budget_bytes is not None
                    else summary_bytes + k * model_exchange_bytes for k in args.neighbors}
-        methods = list(BANDWIDTH_METHODS.items())
+        methods = [(method, BANDWIDTH_METHODS[method]) for method in args.methods]
     else:
         args.neighbors = args.neighbors or [0, 1, 2, 3]
         args.strategy = args.strategy or ['nearest']
