@@ -397,7 +397,7 @@ class BatteryEnvSingle(gym.Env):
         """
         if not np.isfinite(action):
             raise ValueError("氢储能动作必须为有限数值")
-        requested_power = action * (self.P_fc_max if action >= 0 else self.P_el_max)
+        requested_power = action * (self.P_fc_max if action >= 0 else self.P_el_max) * 4
         # 氢系统含气体、热管理和辅助设备；按系统级爬坡假设限制相邻小时出力变化。
         # 有符号功率跨过零点时也受相同约束，电池则不施加这一限制。
         ramp_width = self.h2_ramp * self.dt

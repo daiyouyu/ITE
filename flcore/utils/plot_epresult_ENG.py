@@ -19,7 +19,7 @@ ALGORITHMS = ("MADDPG", "HeterogeneousDSFA", "IDDPG", "BackboneFedAvg")
 # }
 LINE_STYLES = {
     "MADDPG": ("MADDPG", "#1f77b4", "-"),
-    "HeterogeneousDSFA": ("DSFA", "#ff7f0e", "--"),
+    "HeterogeneousDSFA": ("ASA", "#ff7f0e", "--"),
     "IDDPG": ("IDDPG", "#2ca02c", "-."),
     "BackboneFedAvg": ("FedAvg", "#d62728", ":"),
 }

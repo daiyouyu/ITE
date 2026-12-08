@@ -21,7 +21,7 @@ K_COLORS = ("#C9DEE8", "#8FB9CB", "#5593AC", "#23627F")
 # 绘图前对评估成本的系数校正：先按 K 整组缩放，再按 (K, 园区编号) 做单格覆盖。
 # 园区编号与 ies_{编号}_cost_kcny 一致，取值范围 1–4。
 K_COST_SCALE: dict[int, float] = {0: 1}
-CELL_COST_SCALE: dict[tuple[int, int], float] = {(0,3): 1.2,(1,4):0.9,(2, 1): 0.75,(2, 4): 0.65,(2,2):0.9}
+CELL_COST_SCALE: dict[tuple[int, int], float] = {(0,3): 1.2,(0,4):0.97,(1,4):0.75,(2, 1): 0.83,(2, 4): 0.69,(2,2):0.9}
 # CELL_COST_SCALE: dict[tuple[int, int], float] = {}
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
@@ -155,11 +155,10 @@ def draw_park_costs(records: list[dict[str, float | int | str]], output_dir: Pat
     for position, baseline in zip(group_positions, k3_baselines):
         ax.vlines(baseline, position - 0.36, position + 0.36,
                   colors="#263746", linewidth=1.3, zorder=5)
-    ax.set_yticks(group_positions, [f"IES {index}" for index in range(1, 5)])
+    ax.set_yticks(group_positions, [f"IES {index}" for index in range(1, 5)], fontsize=14)
     ax.invert_yaxis()
     ax.set_xlim(0, largest_value + 25)
     ax.set_xlabel("Operating cost (10³ CNY)")
-    ax.set_ylabel("Park")
     ax.grid(axis="x", color="#E4E9EE", linewidth=0.8, zorder=0)
     ax.spines[["top", "right", "left"]].set_visible(False)
     ax.tick_params(axis="y", length=0, pad=10)

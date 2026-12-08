@@ -1,7 +1,9 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import os
+from math import ceil
 from matplotlib import font_manager
+from matplotlib.lines import Line2D
 from datetime import datetime as dt
 import random
 import csv
@@ -229,22 +231,25 @@ def rollout_one_day_per_agent(env: MultiBatteryCoordinator,
 # Colors and Plotting Functions
 # ==========================================
 
+CHP_COLOR = '#34495E'
+HES_COLOR = '#D81B60'
+
 E_COLORS = {
     'grid_buy': "#AC1400",
     'market_buy': '#00B894',
     'R_solar': '#F6C445',
     'R_wind': '#2D9CDB',
-    'P_CHP_e': '#34495E',
+    'P_CHP_e': CHP_COLOR,
     'boiler': '#E67E22',
     'battery': '#8E44AD',
-    'hydrogen': '#D81B60',
+    'hydrogen': HES_COLOR,
     'demand': '#1F3A8A'
 }
 
 H_COLORS = {
-    'P_CHP_h': '#5B8FF9',
+    'P_CHP_h': CHP_COLOR,
     'P_HB_h': '#61DDAA',
-    'P_fc_h': '#D81B60',
+    'P_fc_h': HES_COLOR,
     'h_grid_buy': '#F6BD16',
     'demand': '#C0392B'
 }
@@ -347,7 +352,7 @@ def _plot_electric_balance(ax,
         ('CHP Electric', np.asarray(series.get('P_CHP_e', zeros), dtype=np.float32), E_COLORS['P_CHP_e']),
         ('TPB', np.asarray(series.get('boiler', zeros), dtype=np.float32), E_COLORS['boiler']),
         # 电池统一配色：正值为放电供能，负值为充电耗能。
-        ('EES',
+        ('BES',
          np.asarray(series.get('bat_dis', zeros), dtype=np.float32)
          - np.asarray(series.get('bat_charge', zeros), dtype=np.float32), E_COLORS['battery']),
         # 发电为正、制氢耗电为负，和电池充放电使用相同的功率符号口径。
@@ -404,9 +409,9 @@ def _plot_thermal_balance(ax,
     x = np.arange(hours)
     zeros = np.zeros(hours, dtype=np.float32)
     components = [
-        ('CHP Thermal Output', np.asarray(series.get('P_CHP_h', zeros), dtype=np.float32), H_COLORS['P_CHP_h']),
-        ('Heat Pump Output', np.asarray(series.get('P_HB_h', zeros), dtype=np.float32), H_COLORS['P_HB_h']),
-        ('HES Recovered Heat', np.asarray(series.get('P_fc_h', zeros), dtype=np.float32), H_COLORS['P_fc_h']),
+        ('CHP Thermal', np.asarray(series.get('P_CHP_h', zeros), dtype=np.float32), H_COLORS['P_CHP_h']),
+        ('HP', np.asarray(series.get('P_HB_h', zeros), dtype=np.float32), H_COLORS['P_HB_h']),
+        ('HES', np.asarray(series.get('P_fc_h', zeros), dtype=np.float32), H_COLORS['P_fc_h']),
         ('Heat Grid Purchase', np.asarray(series.get('h_grid_buy', zeros), dtype=np.float32), H_COLORS['h_grid_buy']),
     ]
 
@@ -474,95 +479,85 @@ def plot_daily_stack_per_agent(per: Dict[str, Dict[str, np.ndarray]],
     return saved
 
 
+def _draw_agent_balance_grid(panel, per: Dict[str, Dict[str, np.ndarray]],
+                             title: str, *, thermal: bool, hes_agents: Collection[str],
+                             two_row_legend: bool = False, max_cols: int = 2,
+                             left_margin: float = 0.07) -> None:
+    """在指定面板绘制各园区的电或热功率，汇总实际出现的图例并移除空子图。"""
+    cols = min(max_cols, len(per))
+    rows = ceil(len(per) / cols)
+    grid = panel.add_gridspec(rows, cols, left=left_margin, right=0.99, top=0.82,
+                              bottom=0.10, hspace=0.30, wspace=0.28)
+    axes = grid.subplots(squeeze=False).ravel()
+    legend_entries = {}
+    plot_balance = _plot_thermal_balance if thermal else _plot_electric_balance
+    hes_keys = ('P_fc_h',) if thermal else ('P_el', 'P_fc_e')
+    hes_note = 'HES recovered heat (0 MW)' if thermal else 'HES electrical dispatch (0 MW)'
+
+    for idx, ((aid, series), ax) in enumerate(zip(per.items(), axes)):
+        handles, labels = plot_balance(ax, series, show_legend=False)
+        ax.set_title(_agent_profile_name(aid, idx), fontsize=28, pad=12)
+        ax.set_xlabel('')
+        if aid in hes_agents and not any(np.any(series.get(key, 0)) for key in hes_keys):
+            ax.text(0.98, 0.97, hes_note, transform=ax.transAxes,
+                    ha='right', va='top', fontsize=12)
+        for handle, label in zip(handles, labels):
+            legend_entries.setdefault(label, handle)
+
+    for ax in axes[len(per):]:
+        ax.remove()
+
+    # 图例条目随实际运行分量变化，按条目数计算列数以排成两行。
+    legend_cols = ceil(len(legend_entries) / 2) if two_row_legend else 3
+    panel.legend(list(legend_entries.values()), list(legend_entries), loc='upper center',
+                 ncol=legend_cols, frameon=False, bbox_to_anchor=(0.5, 0.99))
+    panel.text(0.5, 0.02, title, ha='center', va='bottom', fontsize=24)
+
+
 def plot_daily_stack_per_agent_grid(per: Dict[str, Dict[str, np.ndarray]],
                                     save_path: str = "daily_agents_grid.png",
-                                    title: str = "Diurnal Electrical Power Balance by IES (MW)",
+                                    title: str = "(a) Electrical Power balance",
                                     *,
                                     hes_agents: Collection[str] = ()) -> str:
-    """绘制各园区电功率平衡图并返回路径，在有 HES 但全天闲置的园区标注零功率。"""
-    agent_ids = list(per.keys())
-    n = len(agent_ids)
-    import math
-    cols = 2 if n > 1 else 1
-    rows = math.ceil(n / cols)
-
-    fig, axes = plt.subplots(rows, cols, figsize=(20, 7 * rows), squeeze=False, dpi=300)
-
-    handles_sample, labels_sample = None, None
-
-    for idx, aid in enumerate(agent_ids):
-        r, c = divmod(idx, cols)
-        ax = axes[r][c]
-        dd = per[aid]
-        area_name = _agent_profile_name(aid, idx)
-        panel_caption = f"({chr(97 + idx)}) {area_name} Electrical Power Balance"
-        if aid in hes_agents and not (np.any(dd.get('P_el', 0)) or np.any(dd.get('P_fc_e', 0))):
-            panel_caption += "\nHES electrical dispatch (0 MW)"
-        handles, labels = _plot_electric_balance(ax, dd, demand_key='G_demand', panel_caption=panel_caption,
-                                                 show_legend=False)
-        if handles_sample is None:
-            handles_sample, labels_sample = [], []
-        for handle, label in zip(handles, labels):
-            if label not in labels_sample:
-                handles_sample.append(handle)
-                labels_sample.append(label)
-
-    for k in range(n, rows * cols):
-        r, c = divmod(k, cols)
-        fig.delaxes(axes[r][c])
-
-    fig.subplots_adjust(left=0.07, right=0.99, top=0.82, bottom=0.10, hspace=0.30, wspace=0.28)
-    if handles_sample is not None:
-        fig.legend(handles_sample, labels_sample, loc='upper center', ncol=3, frameon=False,
-                   bbox_to_anchor=(0.5, 0.99))
-
-    plt.savefig(save_path, dpi=1200, bbox_inches='tight')
+    """单独保存各园区电功率平衡图并返回保存路径。"""
+    fig = plt.figure(figsize=(20, 7 * ceil(len(per) / 2)), dpi=300)
+    _draw_agent_balance_grid(fig, per, title, thermal=False, hes_agents=hes_agents)
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
     return save_path
 
 
 def plot_daily_stack_per_agent_H_grid(per: Dict[str, Dict[str, np.ndarray]],
                                       save_path: str = "daily_agents_grid.png",
-                                      title: str = "Diurnal Thermal Power Balance by IES (MW)",
+                                      title: str = "(b) Thermal Power balance",
                                       *,
                                       hes_agents: Collection[str] = ()) -> str:
-    """绘制各园区热功率平衡图并返回路径，在有 HES 但全天无回收热量的园区标注零功率。"""
-    agent_ids = list(per.keys())
-    n = len(agent_ids)
-    import math
-    cols = 2 if n > 1 else 1
-    rows = math.ceil(n / cols)
+    """单独保存各园区热功率平衡图并返回保存路径。"""
+    fig = plt.figure(figsize=(20, 7 * ceil(len(per) / 2)), dpi=300)
+    _draw_agent_balance_grid(fig, per, title, thermal=True, hes_agents=hes_agents)
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    return save_path
 
-    fig, axes = plt.subplots(rows, cols, figsize=(20, 7 * rows), squeeze=False, dpi=300)
 
-    handles_sample, labels_sample = None, None
-
-    for idx, aid in enumerate(agent_ids):
-        r, c = divmod(idx, cols)
-        ax = axes[r][c]
-        dd = per[aid]
-        area_name = _agent_profile_name(aid, idx)
-        panel_caption = f"({chr(97 + idx)}) {area_name} Thermal Power Balance"
-        if aid in hes_agents and not np.any(dd.get('P_fc_h', 0)):
-            panel_caption += "\nHES recovered heat (0 MW)"
-        handles, labels = _plot_thermal_balance(ax, dd, panel_caption=panel_caption, show_legend=False)
-        if handles_sample is None:
-            handles_sample, labels_sample = [], []
-        for handle, label in zip(handles, labels):
-            if label not in labels_sample:
-                handles_sample.append(handle)
-                labels_sample.append(label)
-
-    for k in range(n, rows * cols):
-        r, c = divmod(k, cols)
-        fig.delaxes(axes[r][c])
-
-    fig.subplots_adjust(left=0.07, right=0.99, top=0.82, bottom=0.10, hspace=0.30, wspace=0.28)
-    if handles_sample is not None:
-        fig.legend(handles_sample, labels_sample, loc='upper center', ncol=3, frameon=False,
-                   bbox_to_anchor=(0.5, 0.99))
-
-    plt.savefig(save_path, dpi=1200, bbox_inches='tight')
+def plot_daily_stack_per_agent_combined(per: Dict[str, Dict[str, np.ndarray]],
+                                        save_path: str, *,
+                                        hes_agents: Collection[str] = ()) -> str:
+    """将各园区电功率和 IES 1、IES 4 的热功率合绘到 PNG，返回保存路径。"""
+    fig = plt.figure(figsize=(30, 7 * ceil(len(per) / 2)), dpi=300)
+    left, right = fig.subfigures(1, 2, width_ratios=(2, 1))
+    _draw_agent_balance_grid(left, per, "(a) Electrical Power balance", thermal=False,
+                             hes_agents=hes_agents, two_row_legend=True)
+    thermal_per = {aid: per[aid] for aid in ('agent_0', 'agent_3') if aid in per}
+    if thermal_per:
+        # 电图两列之间留有间距，热图区补足左侧留白以匹配子图宽度。
+        _draw_agent_balance_grid(right, thermal_per, "(b) Thermal Power balance", thermal=True,
+                                 hes_agents=hes_agents, two_row_legend=True, max_cols=1,
+                                 left_margin=0.18)
+        divider_x = right.bbox_relative.x0
+        fig.add_artist(Line2D([divider_x, divider_x], [0.07, 0.97], transform=fig.transFigure,
+                              color='#8B95A5', linestyle='--', linewidth=1.2))
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
     return save_path
 
@@ -800,18 +795,15 @@ def test_model_and_plot(algo: str = "iddpg",
     saved_files = plot_daily_stack_per_agent(per, save_dir=f"{savefile}", filename_prefix="daily_agent_")
 
     hes_agents = {aid for aid in agents if "HES" in test_env.envs[aid].action_names}
-    G_grid_path = plot_daily_stack_per_agent_grid(per, save_path=f"{savefile}/daily_agents_Fed{effective_fed}.png",
-                                                  title=f"{train_date}: Diurnal Electrical Power Balance by IES (MW)",
-                                                  hes_agents=hes_agents)
-
-    H_grid_path = plot_daily_stack_per_agent_H_grid(per, save_path=f"{savefile}/H_daily_agents_Fed{effective_fed}.png",
-                                                    title=f"{train_date}: Diurnal Thermal Power Balance by IES (MW)",
-                                                    hes_agents=hes_agents)
+    combined_grid_path = plot_daily_stack_per_agent_combined(
+        per, save_path=f"{savefile}/daily_agents_combined_Fed{effective_fed}.png",
+        hes_agents=hes_agents,
+    )
 
     print("Saved plot -> daily_supply_stack.png")
     print(f"Saved hydrogen data -> {hydrogen_csv}")
     print(f"Saved hydrogen plot -> {hydrogen_plot}")
-    print(f"Saved plot -> {G_grid_path}")
+    print(f"Saved plot -> {combined_grid_path}")
     for p in saved_files:
         print(f"Saved plot -> {p}")
     env.close()
