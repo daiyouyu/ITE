@@ -4,6 +4,7 @@
 结果
 data/figure
 *.png
+*.pdf
 *.pt
 docs
 

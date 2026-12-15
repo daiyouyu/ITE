@@ -1,0 +1,142 @@
+"""沿用异构 IDDPG 训练环境，仅将联邦通信改为各园区错峰访问模型中心。"""
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import numpy as np
+import torch
+
+from chinese_run.async_center import ModelCenter, visit
+from flcore.algorithm.IDDPG import IDDPG
+from flcore.Env.multi_env import MultiBatteryCoordinator
+from flcore.train.train_common import (
+    default_presets, flatten_actions, flatten_obs, infer_dims, list_by_agents,
+    load_series_split, save_action_config,
+)
+from flcore.utils.dispatch_evaluation import evaluate_training_day
+
+
+def parse_args() -> argparse.Namespace:
+    """读取训练与通信参数，拒绝重叠访问时刻和训练期内的评估日期。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epochs", type=int, default=8000)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--train-days", type=int, default=1)
+    parser.add_argument("--train-date", default="2019-01-01")
+    parser.add_argument("--eval-date", default="2019-07-01")
+    parser.add_argument("--period", type=int, default=24, help="访问周期（环境步）")
+    parser.add_argument("--offsets", type=int, nargs=4, default=[3, 9, 18, 24],
+                        help="按园区顺序设置周期内访问步，从 1 开始")
+    parser.add_argument("--half-life", type=float, default=24, help="缓存半衰期（环境步）")
+    parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
+    parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
+    args = parser.parse_args()
+    if min(args.epochs, args.train_days) < 1 or not 0 <= args.seed < 2**32:
+        parser.error("训练回合和天数须为正，种子须在 0 到 2^32-1 之间")
+    if len(set(args.offsets)) != 4 or not all(1 <= n <= args.period for n in args.offsets):
+        parser.error("四个访问步必须互异且在 1 至 period 内")
+    if not all(math.isfinite(x) and x > 0 for x in (args.half_life, args.self_score)):
+        parser.error("半衰期和本地基准分必须为有限正数")
+    try:
+        start = date.fromisoformat(args.train_date)
+        evaluation = date.fromisoformat(args.eval_date)
+    except ValueError:
+        parser.error("日期格式应为 YYYY-MM-DD")
+    if start <= evaluation < start + timedelta(days=args.train_days):
+        parser.error("评估日不可落入训练区间")
+    args.output_root = args.output_root.resolve()
+    return args
+
+
+def train(args: argparse.Namespace, output: Path) -> None:
+    """按原训练节奏推进全部园区，跨回合保留中心快照和时钟，结果写入新目录。"""
+    presets = default_presets(compact_actions=True)
+    series, _, _, train_idx, _ = load_series_split(
+        train_days=args.train_days, test_days=0, train_start_date=args.train_date,
+    )
+    env = MultiBatteryCoordinator(series, **presets.env_kwargs)
+    try:
+        obs_dims, act_dims, limits, agents = infer_dims(env)
+        if len(agents) != len(args.offsets):
+            raise ValueError(f"访问步数量与园区数不一致 {agents}")
+        for i, agent in enumerate(agents):
+            env.action_spaces[agent].seed(args.seed + i)
+        model = IDDPG(obs_dims, act_dims, limits, **presets.algo_kwargs,
+                      action_names=[env.envs[a].action_names for a in agents])
+        save_action_config(output, env)
+        schedule = {offset: i for i, offset in enumerate(args.offsets)}
+        center = ModelCenter()
+        rng = random.Random(args.seed)
+        horizon = len(train_idx)
+        rewards = np.zeros((len(agents), args.epochs), dtype=np.float32)
+        step = 0
+        ready = False
+        with (output / "communication.jsonl").open("w", encoding="utf-8") as log:
+            for episode in range(args.epochs):
+                obs, _ = env.reset()
+                for t in range(horizon):
+                    states = list_by_agents(obs, agents)
+                    if step < presets.noise_warmup_steps:
+                        actions = [env.action_spaces[a].sample() for a in agents]
+                    else:
+                        actions = model.select_actions(states, noise_scale=0.3 * (1 - t / horizon))
+                    obs, reward, term, trunc, _ = env.step(dict(zip(agents, actions, strict=True)))
+                    values = list_by_agents(reward, agents)
+                    done = [bool(term[a]) or bool(trunc[a]) for a in agents]
+                    model.replay.add(flatten_obs(states), flatten_actions(actions), values,
+                                     flatten_obs(list_by_agents(obs, agents)), done)
+                    rewards[:, episode] += np.asarray(values, dtype=np.float32)
+                    step += 1
+                    if step % 3 == 0:
+                        model.update(record_descriptors=False)
+                        ready = model.replay.size() >= model.batch_size
+                    # 等第一次有效更新后才开始通信，避免未训练的 Critic 决定权重。
+                    receiver = schedule.get((step - 1) % args.period + 1)
+                    if ready and receiver is not None:
+                        event = visit(model, center, receiver, step, rng,
+                                      args.half_life, args.self_score)
+                        event.update(episode=episode + 1, agent=agents[receiver])
+                        print(json.dumps(event, allow_nan=False), file=log, flush=True)
+                    if all(done):
+                        break
+                rewards[:, episode] = rewards[:, episode] / (t + 1) * 24
+                if (episode + 1) % 100 == 0 or episode + 1 == args.epochs:
+                    print(f"回合 {episode + 1}/{args.epochs}，累计步数 {step}", flush=True)
+        if len(center.latest) < 2:
+            print("本次训练不足以评估其他园区，请增加回合数")
+        model.save_to_directory(str(output / "models"), fed=True)
+        np.savez(output / "rewards.npz", rewards=rewards)
+    finally:
+        env.close()
+
+
+def main() -> None:
+    """建立独立批次，训练后调用原项目的留出日评估。"""
+    args = parse_args()
+    os.chdir(ROOT)
+    torch.set_num_threads(1)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output.mkdir(parents=True)
+    print(f"结果目录 {output}", flush=True)
+    (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
+    train(args, output)
+    result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
+                                   federated=True, algorithm="IDDPG")
+    (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"留出日系统成本 {result['system_cost_cny']:.2f} CNY")
+
+
+if __name__ == "__main__":
+    main()
