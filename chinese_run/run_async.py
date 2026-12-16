@@ -31,8 +31,8 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 def parse_args() -> argparse.Namespace:
     """读取训练与通信参数，拒绝重叠访问时刻和训练期内的评估日期。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C2", "C3"],
-                        help="本轮对照使用 --groups C C1 C2 C3，省略时沿用原 A 入口")
+    parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C3"],
+                        help="纯缓存年龄与贡献稳定性对照使用 --groups C1 C3，省略时沿用原 A 入口")
     parser.add_argument("--trial-ratio", type=float, default=0.05)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-external", type=float, default=0.1)
@@ -169,14 +169,13 @@ def main() -> None:
     output.mkdir(parents=True)
     relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
                     max_external=args.max_external, tolerance=args.tolerance)
-    competition = dict(trial_ratio=args.trial_ratio, temperature=args.temperature)
     policies = {
         "A": Policy(),
         "B": Policy(trial_ratio=args.trial_ratio),
         "C": Policy(**relative),
-        "C1": Policy(**competition, competition="standardized"),
-        "C2": Policy(**competition, competition="win_rate"),
-        "C3": Policy(**competition, competition="stability"),
+        "C1": Policy(competition="age_only"),
+        "C3": Policy(trial_ratio=args.trial_ratio, temperature=args.temperature,
+                     competition="stability"),
     }
     if args.groups:
         (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")

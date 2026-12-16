@@ -8,7 +8,7 @@ import torch
 
 from flcore.algorithm.IDDPG import IDDPG
 from chinese_run.aggregation import (
-    Policy, competition_weights, mix_backbones, positive_weights, relative_weights,
+    Policy, age_weights, competition_weights, mix_backbones, positive_weights, relative_weights,
     review_gain, trial_backbone,
 )
 
@@ -41,26 +41,37 @@ class ModelCenter:
 def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
           rng: random.Random, half_life: float, self_score: float,
           policy: Policy = Policy(), review_rng: random.Random | None = None) -> dict:
-    """上传并用本地 Critic 评估其他快照，返回本次通信记录。
+    """上传快照并按组别聚合，返回本次通信记录。纯年龄组跳过贡献评价。
 
     step 和 half_life 均以累计环境步计。self_score 为本地正基准分。
     调用方保证已开始梯度更新，无候选时保留本地模型。
     """
     actor = model.actors[index]
-    critic = model.critics[index]
     local = center.upload(index, actor, step)
     peers = {j: snap for j, snap in center.latest.items() if j != index}
     record = dict(step=step, receiver=index, version=local.version, self_weight=1.0, peers=[],
-                  decision="empty", review_gain=None, proposed_external=0.0)
+                  decision="empty", review_gain=None, proposed_external=0.0,
+                  competition=policy.competition)
     if not peers:
         return record
 
-    # 联合回放仅用于沿用已有存储接口，所有候选共用接收方的同一批本地观测。
-    observations = model.replay.sample(model.batch_size, rng=rng)[0]
-    states = torch.as_tensor(observations[:, model._obs_slices[index]],
-                             device=next(actor.parameters()).device)
-    baseline = critic(states, actor(states))
+    age_only = policy.competition == "age_only"
+    if age_only and policy.review:
+        raise ValueError("纯缓存年龄对照不能启用 Critic 复评")
+    if not age_only:
+        # 只有需要评价贡献的组才采样，所有候选共用同一批本地观测。
+        critic = model.critics[index]
+        observations = model.replay.sample(model.batch_size, rng=rng)[0]
+        states = torch.as_tensor(observations[:, model._obs_slices[index]],
+                                 device=next(actor.parameters()).device)
+        baseline = critic(states, actor(states))
     for j, snap in peers.items():
+        age = step - snap.step
+        peer = dict(source=j, version=snap.version, upload_step=snap.step,
+                    age=age, freshness=2.0 ** (-age / half_life))
+        record["peers"].append(peer)
+        if age_only:
+            continue
         # 临时替换共享层，保留接收方的动作输出层，不改动正在训练的参数。
         trial = trial_backbone(local.backbone, snap.backbone, policy.trial_ratio)
         actions = torch.func.functional_call(actor, trial, (states,))
@@ -68,18 +79,14 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
         gain = delta.mean().item()
         if not math.isfinite(gain):
             raise FloatingPointError(f"贡献异常 step={step}, receiver={index}, source={j}")
-        age = step - snap.step
-        freshness = 2.0 ** (-age / half_life)
-        peer = dict(source=j, version=snap.version, upload_step=snap.step,
-                    age=age, gain=gain, freshness=freshness)
-        if policy.competition == "win_rate":
-            peer["win_rate"] = (delta > 0).float().mean().item()
-        elif policy.competition == "stability":
+        peer["gain"] = gain
+        if policy.competition == "stability":
             peer["gain_std"] = delta.std(correction=1 if delta.numel() > 1 else 0).item()
-        record["peers"].append(peer)
 
     entries = record["peers"]
-    if policy.competition:
+    if age_only:
+        weight = age_weights(entries)
+    elif policy.competition:
         weight = competition_weights(entries, policy)
     elif policy.relative:
         weight = relative_weights(entries, policy)

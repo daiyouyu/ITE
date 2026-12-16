@@ -19,24 +19,26 @@ class Policy:
     max_external: float = 0.1
     tolerance: float = 0.05
     min_gain: float = 0.0
-    competition: Literal["standardized", "win_rate", "stability"] | None = None
+    competition: Literal["stability", "age_only"] | None = None
+
+
+def age_weights(peers: list[dict]) -> float:
+    """仅按缓存时效归一化，写入外部权重。本地年龄为零，无候选时返回 1。"""
+    total = 1.0 + sum(peer["freshness"] for peer in peers)
+    for peer in peers:
+        peer["score"] = peer["freshness"]
+        peer["weight"] = peer["score"] / total
+    return 1.0 / total
 
 
 def competition_weights(peers: list[dict], policy: Policy) -> float:
     """本地与外部主干共同归一化，写入各来源分数和权重，返回自身权重。
 
-    本地基准贡献为零，胜率基准为 0.5。无外部来源时本地权重为 1。
+    本地基准贡献为零，外部贡献按批内 Q 差的样本标准差缩放。无来源时本地权重为 1。
     """
-    if policy.competition == "standardized":
-        gains = [0.0, *(p["gain"] for p in peers)]
-        mean, scale = fmean(gains), pstdev(gains) + 1e-8
-        values = [(g - mean) / scale for g in gains]
-    elif policy.competition == "win_rate":
-        values = [0.0, *(p["win_rate"] - 0.5 for p in peers)]
-    elif policy.competition == "stability":
-        values = [0.0, *(p["gain"] / (p["gain_std"] + 1e-8) for p in peers)]
-    else:
+    if policy.competition != "stability":
         raise ValueError(f"未知竞争方式 {policy.competition}")
+    values = [0.0, *(p["gain"] / (p["gain_std"] + 1e-8) for p in peers)]
 
     # 先平移再取指数，防止 C3 在批内波动接近零时溢出。
     peak = max(values)
