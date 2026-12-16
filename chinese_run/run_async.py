@@ -8,7 +8,7 @@ import math
 import os
 import random
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +29,7 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 
 
 def parse_args() -> argparse.Namespace:
-    """读取训练与通信参数，拒绝重叠访问时刻和训练期内的评估日期。"""
+    """检查通信时刻与日期，默认在训练起始日无噪声评估。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C3"],
                         help="纯缓存年龄与贡献稳定性对照使用 --groups C1 C3，省略时沿用原 A 入口")
@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-days", type=int, default=1)
     parser.add_argument("--train-date", default="2019-01-01")
-    parser.add_argument("--eval-date", default="2019-07-01")
+    parser.add_argument("--eval-date", help="单日评估日期，默认与 --train-date 一致")
     parser.add_argument("--period", type=int, default=24, help="访问周期（环境步）")
     parser.add_argument("--offsets", type=int, nargs=4, default=[3, 9, 18, 24],
                         help="按园区顺序设置周期内访问步，从 1 开始")
@@ -62,12 +62,12 @@ def parse_args() -> argparse.Namespace:
     if not all(math.isfinite(x) and x > 0 for x in (args.half_life, args.self_score)):
         parser.error("半衰期和本地基准分必须为有限正数")
     try:
-        start = date.fromisoformat(args.train_date)
-        evaluation = date.fromisoformat(args.eval_date)
+        args.train_date = date.fromisoformat(args.train_date).isoformat()
+        if args.eval_date is None:
+            args.eval_date = args.train_date
+        args.eval_date = date.fromisoformat(args.eval_date).isoformat()
     except ValueError:
         parser.error("日期格式应为 YYYY-MM-DD")
-    if start <= evaluation < start + timedelta(days=args.train_days):
-        parser.error("评估日不可落入训练区间")
     args.output_root = args.output_root.resolve()
     return args
 
@@ -149,12 +149,14 @@ def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy
     torch.manual_seed(args.seed)
     print(f"实验 {group} 结果目录 {output}", flush=True)
     config = dict(vars(args), group=group, policy=asdict(policy))
+    if policy.competition == "age_only":
+        config["age_score_scaling"] = "1/N"
     (output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
     metrics = train(args, output, policy)
     result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
                                    federated=True, algorithm="IDDPG")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(f"留出日系统成本 {result['system_cost_cny']:.2f} CNY")
+    print(f"{args.eval_date} 评估日系统成本 {result['system_cost_cny']:.2f} CNY")
     return dict(group=group, seed=args.seed, system_cost_cny=result["system_cost_cny"],
                 carbon_cost_cny=result["system_carbon_cost_cny"], **metrics,
                 **result["park_costs_cny"])

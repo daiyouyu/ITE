@@ -22,11 +22,15 @@ class Policy:
     competition: Literal["stability", "age_only"] | None = None
 
 
-def age_weights(peers: list[dict]) -> float:
-    """仅按缓存时效归一化，写入外部权重。本地年龄为零，无候选时返回 1。"""
-    total = 1.0 + sum(peer["freshness"] for peer in peers)
+def age_weights(peers: list[dict], park_count: int) -> float:
+    """将外部时效分除以含自身的园区总数，再归一化。无候选时本地权重为 1。"""
+    # 初始缓存未填满时也使用固定的系统规模，避免分母随上传顺序变化。
+    if park_count <= len(peers):
+        raise ValueError("园区总数必须包含接收方和全部候选园区")
     for peer in peers:
-        peer["score"] = peer["freshness"]
+        peer["score"] = peer["freshness"] / park_count
+    total = 1.0 + sum(peer["score"] for peer in peers)
+    for peer in peers:
         peer["weight"] = peer["score"] / total
     return 1.0 / total
 

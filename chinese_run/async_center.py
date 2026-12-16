@@ -85,7 +85,7 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
 
     entries = record["peers"]
     if age_only:
-        weight = age_weights(entries)
+        weight = age_weights(entries, model.n_agents)
     elif policy.competition:
         weight = competition_weights(entries, policy)
     elif policy.relative:
