@@ -7,6 +7,9 @@ from dataclasses import dataclass
 import torch
 
 from flcore.algorithm.IDDPG import IDDPG
+from chinese_run.aggregation import (
+    Policy, mix_backbones, positive_weights, relative_weights, review_gain, trial_backbone,
+)
 
 
 @dataclass(frozen=True)
@@ -35,7 +38,8 @@ class ModelCenter:
 
 @torch.no_grad()
 def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
-          rng: random.Random, half_life: float, self_score: float) -> dict:
+          rng: random.Random, half_life: float, self_score: float,
+          policy: Policy = Policy(), review_rng: random.Random | None = None) -> dict:
     """上传并用本地 Critic 评估其他快照，返回本次通信记录。
 
     step 和 half_life 均以累计环境步计。self_score 为本地正基准分。
@@ -45,7 +49,8 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     critic = model.critics[index]
     local = center.upload(index, actor, step)
     peers = {j: snap for j, snap in center.latest.items() if j != index}
-    record = dict(step=step, receiver=index, version=local.version, self_weight=1.0, peers=[])
+    record = dict(step=step, receiver=index, version=local.version, self_weight=1.0, peers=[],
+                  decision="empty", review_gain=None, proposed_external=0.0)
     if not peers:
         return record
 
@@ -56,26 +61,39 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     baseline = critic(states, actor(states))
     for j, snap in peers.items():
         # 临时替换共享层，保留接收方的动作输出层，不改动正在训练的参数。
-        actions = torch.func.functional_call(actor, snap.backbone, (states,))
+        trial = trial_backbone(local.backbone, snap.backbone, policy.trial_ratio)
+        actions = torch.func.functional_call(actor, trial, (states,))
         gain = (critic(states, actions) - baseline).mean().item()
         if not math.isfinite(gain):
             raise FloatingPointError(f"贡献异常 step={step}, receiver={index}, source={j}")
         age = step - snap.step
         freshness = 2.0 ** (-age / half_life)
-        score = max(gain, 0.0) * freshness
         record["peers"].append(dict(source=j, version=snap.version, upload_step=snap.step,
-                                    age=age, gain=gain, freshness=freshness, score=score))
+                                    age=age, gain=gain, freshness=freshness))
 
-    total = self_score + sum(p["score"] for p in record["peers"])
-    record["self_weight"] = self_score / total
-    for peer in record["peers"]:
-        peer["weight"] = peer["score"] / total
-    if total > self_score:
-        for name, param in actor.named_parameters():
-            if name not in local.backbone:
-                continue
-            param.copy_(local.backbone[name] * record["self_weight"])
-            for peer in record["peers"]:
-                if peer["weight"] > 0:
-                    param.add_(peers[peer["source"]].backbone[name], alpha=peer["weight"])
+    entries = record["peers"]
+    weight = (relative_weights(entries, policy) if policy.relative
+              else positive_weights(entries, self_score))
+    record["proposed_external"] = 1 - weight
+    if weight == 1:
+        record["decision"] = "filtered"
+        return record
+    candidate = mix_backbones(local.backbone, {j: s.backbone for j, s in peers.items()},
+                              entries, weight)
+    if policy.review:
+        if review_rng is None:
+            raise ValueError("复评需要独立随机源")
+        batch = model.replay.sample(model.batch_size, rng=review_rng)[0]
+        check = torch.as_tensor(batch[:, model._obs_slices[index]], device=states.device)
+        record["review_gain"] = review_gain(actor, critic, check, candidate)
+        if record["review_gain"] <= policy.min_gain:
+            record["decision"] = "rejected"
+            for peer in entries:
+                peer["proposed_weight"] = peer["weight"]
+                peer["weight"] = 0.0
+            return record
+    record.update(self_weight=weight, decision="accepted")
+    for name, param in actor.named_parameters():
+        if name in candidate:
+            param.copy_(candidate[name])
     return record

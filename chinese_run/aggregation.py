@@ -1,0 +1,78 @@
+"""可独立替换的试聚合、权重分配和提交前复评。"""
+
+import math
+from dataclasses import dataclass
+from statistics import fmean, pstdev
+
+import torch
+
+Backbone = dict[str, torch.Tensor]
+
+
+@dataclass(frozen=True)
+class Policy:
+    trial_ratio: float = 1.0
+    relative: bool = False
+    review: bool = False
+    temperature: float = 1.0
+    max_external: float = 0.1
+    tolerance: float = 0.05
+    min_gain: float = 0.0
+
+
+def trial_backbone(local: Backbone, source: Backbone, ratio: float) -> Backbone:
+    """仅为打分生成临时主干，比例为 1 时直接使用来源快照。"""
+    if ratio == 1:
+        return source
+    return {key: value.lerp(source[key], ratio) for key, value in local.items()}
+
+
+def positive_weights(peers: list[dict], self_score: float) -> float:
+    """按正贡献和缓存时效分配权重，写入候选记录并返回本地权重。"""
+    for peer in peers:
+        peer["score"] = max(peer["gain"], 0.0) * peer["freshness"]
+    total = self_score + sum(p["score"] for p in peers)
+    for peer in peers:
+        peer["weight"] = peer["score"] / total
+    return self_score / total
+
+
+def relative_weights(peers: list[dict], policy: Policy) -> float:
+    """按标准化贡献分配外部份额，绝对收益过低时退出，返回本地权重。"""
+    gains = [p["gain"] for p in peers]
+    mean, scale = fmean(gains), pstdev(gains) + 1e-8
+    # 排除明显有害的来源。其余候选允许小幅负值，防止仅靠排名强制聚合。
+    best = max(gains)
+    beta = policy.max_external * max(0.0, 1 + min(best, 0.0) / policy.tolerance)
+    for peer in peers:
+        z = (peer["gain"] - mean) / scale
+        peer["z"] = z
+        # 减去最大值等价于平移 softmax，单个候选或同分时仅按时效区分。
+        exponent = (peer["gain"] - best) / scale / policy.temperature
+        peer["score"] = (math.exp(exponent) * peer["freshness"]
+                         if peer["gain"] > -policy.tolerance else 0.0)
+    total = sum(p["score"] for p in peers)
+    for peer in peers:
+        peer["weight"] = beta * peer["score"] / total if total else 0.0
+    return 1 - beta if total else 1.0
+
+
+def mix_backbones(local: Backbone, sources: dict[int, Backbone], peers: list[dict],
+                  self_weight: float) -> Backbone:
+    """构造待提交主干，保留所有原快照，便于复评失败时直接丢弃。"""
+    result = {key: value * self_weight for key, value in local.items()}
+    for peer in peers:
+        if peer["weight"] > 0:
+            for key, value in result.items():
+                value.add_(sources[peer["source"]][key], alpha=peer["weight"])
+    return result
+
+
+def review_gain(actor: torch.nn.Module, critic: torch.nn.Module,
+                states: torch.Tensor, candidate: Backbone) -> float:
+    """在新采样的本地状态上计算组合相对原策略的平均 Q 增量。"""
+    actions = torch.func.functional_call(actor, candidate, (states,))
+    gain = (critic(states, actions) - critic(states, actor(states))).mean().item()
+    if not math.isfinite(gain):
+        raise FloatingPointError("组合复评出现非有限 Q 差")
+    return gain

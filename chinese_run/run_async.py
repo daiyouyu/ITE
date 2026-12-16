@@ -1,6 +1,8 @@
 """沿用异构 IDDPG 训练环境，仅将联邦通信改为各园区错峰访问模型中心。"""
 
 import argparse
+import csv
+from dataclasses import asdict
 import json
 import math
 import os
@@ -16,6 +18,7 @@ import numpy as np
 import torch
 
 from chinese_run.async_center import ModelCenter, visit
+from chinese_run.aggregation import Policy
 from flcore.algorithm.IDDPG import IDDPG
 from flcore.Env.multi_env import MultiBatteryCoordinator
 from flcore.train.train_common import (
@@ -28,6 +31,12 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 def parse_args() -> argparse.Namespace:
     """读取训练与通信参数，拒绝重叠访问时刻和训练期内的评估日期。"""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--groups", nargs="+", choices=list("ABCD"), help="顺序运行指定组，省略时沿用原 A 入口")
+    parser.add_argument("--trial-ratio", type=float, default=0.05)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--max-external", type=float, default=0.1)
+    parser.add_argument("--tolerance", type=float, default=0.05)
+    parser.add_argument("--min-gain", type=float, default=0.0)
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-days", type=int, default=1)
@@ -40,6 +49,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
     args = parser.parse_args()
+    if args.groups and len(set(args.groups)) != len(args.groups):
+        parser.error("实验组不可重复")
+    if not (0 < args.trial_ratio < 1 and 0 < args.max_external <= 1):
+        parser.error("试聚合比例应在 (0,1)，外部权重上限应在 (0,1]")
+    if not all(math.isfinite(x) and x > 0 for x in (args.temperature, args.tolerance)):
+        parser.error("温度与负贡献容忍度必须为有限正数")
+    if not math.isfinite(args.min_gain) or args.min_gain < 0:
+        parser.error("复评阈值必须为有限非负数")
     if min(args.epochs, args.train_days) < 1 or not 0 <= args.seed < 2**32:
         parser.error("训练回合和天数须为正，种子须在 0 到 2^32-1 之间")
     if len(set(args.offsets)) != 4 or not all(1 <= n <= args.period for n in args.offsets):
@@ -57,7 +74,7 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def train(args: argparse.Namespace, output: Path) -> None:
+def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> dict:
     """按原训练节奏推进全部园区，跨回合保留中心快照和时钟，结果写入新目录。"""
     presets = default_presets(compact_actions=True)
     series, _, _, train_idx, _ = load_series_split(
@@ -76,6 +93,9 @@ def train(args: argparse.Namespace, output: Path) -> None:
         schedule = {offset: i for i, offset in enumerate(args.offsets)}
         center = ModelCenter()
         rng = random.Random(args.seed)
+        review_rng = random.Random(args.seed + 2**32)
+        counts = dict(empty=0, filtered=0, rejected=0, accepted=0)
+        external = 0.0
         horizon = len(train_idx)
         rewards = np.zeros((len(agents), args.epochs), dtype=np.float32)
         step = 0
@@ -103,7 +123,9 @@ def train(args: argparse.Namespace, output: Path) -> None:
                     receiver = schedule.get((step - 1) % args.period + 1)
                     if ready and receiver is not None:
                         event = visit(model, center, receiver, step, rng,
-                                      args.half_life, args.self_score)
+                                      args.half_life, args.self_score, policy, review_rng)
+                        counts[event["decision"]] += 1
+                        external += 1 - event["self_weight"]
                         event.update(episode=episode + 1, agent=agents[receiver])
                         print(json.dumps(event, allow_nan=False), file=log, flush=True)
                     if all(done):
@@ -115,27 +137,60 @@ def train(args: argparse.Namespace, output: Path) -> None:
             print("本次训练不足以评估其他园区，请增加回合数")
         model.save_to_directory(str(output / "models"), fed=True)
         np.savez(output / "rewards.npz", rewards=rewards)
+        visits = sum(counts.values())
+        return dict(visits=visits, **counts, acceptance_rate=counts["accepted"] / max(1, visits),
+                    mean_external=external / max(1, visits),
+                    last100_reward=float(rewards[:, -100:].sum(axis=0).mean()))
     finally:
         env.close()
 
 
-def main() -> None:
-    """建立独立批次，训练后调用原项目的留出日评估。"""
-    args = parse_args()
-    os.chdir(ROOT)
-    torch.set_num_threads(1)
+def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy) -> dict:
+    """每组重置随机源、缓存和网络，保存独立结果并返回汇总行。"""
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    output.mkdir(parents=True)
-    print(f"结果目录 {output}", flush=True)
-    (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
-    train(args, output)
+    print(f"实验 {group} 结果目录 {output}", flush=True)
+    config = dict(vars(args), group=group, policy=asdict(policy))
+    (output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
+    metrics = train(args, output, policy)
     result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
                                    federated=True, algorithm="IDDPG")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"留出日系统成本 {result['system_cost_cny']:.2f} CNY")
+    return dict(group=group, seed=args.seed, system_cost_cny=result["system_cost_cny"],
+                carbon_cost_cny=result["system_carbon_cost_cny"], **metrics,
+                **result["park_costs_cny"])
+
+
+def main() -> None:
+    """集中组装消融策略，按用户指定顺序运行，每组完成后立即保存汇总。"""
+    args = parse_args()
+    os.chdir(ROOT)
+    torch.set_num_threads(1)
+    output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output.mkdir(parents=True)
+    relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
+                    max_external=args.max_external, tolerance=args.tolerance)
+    policies = {
+        "A": Policy(),
+        "B": Policy(trial_ratio=args.trial_ratio),
+        "C": Policy(**relative),
+        "D": Policy(**relative, review=True, min_gain=args.min_gain),
+    }
+    if args.groups:
+        (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
+    for group in args.groups or ["A"]:
+        directory = output
+        if args.groups:
+            directory = output / group
+            directory.mkdir()
+        row = run_group(args, directory, group, policies[group])
+        with (output / "summary.csv").open("a", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row))
+            if not stream.tell():
+                writer.writeheader()
+            writer.writerow(row)
 
 
 if __name__ == "__main__":
