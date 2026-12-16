@@ -31,12 +31,12 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 def parse_args() -> argparse.Namespace:
     """读取训练与通信参数，拒绝重叠访问时刻和训练期内的评估日期。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--groups", nargs="+", choices=list("ABCD"), help="顺序运行指定组，省略时沿用原 A 入口")
+    parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C2", "C3"],
+                        help="本轮对照使用 --groups C C1 C2 C3，省略时沿用原 A 入口")
     parser.add_argument("--trial-ratio", type=float, default=0.05)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-external", type=float, default=0.1)
     parser.add_argument("--tolerance", type=float, default=0.05)
-    parser.add_argument("--min-gain", type=float, default=0.0)
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-days", type=int, default=1)
@@ -55,8 +55,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("试聚合比例应在 (0,1)，外部权重上限应在 (0,1]")
     if not all(math.isfinite(x) and x > 0 for x in (args.temperature, args.tolerance)):
         parser.error("温度与负贡献容忍度必须为有限正数")
-    if not math.isfinite(args.min_gain) or args.min_gain < 0:
-        parser.error("复评阈值必须为有限非负数")
     if min(args.epochs, args.train_days) < 1 or not 0 <= args.seed < 2**32:
         parser.error("训练回合和天数须为正，种子须在 0 到 2^32-1 之间")
     if len(set(args.offsets)) != 4 or not all(1 <= n <= args.period for n in args.offsets):
@@ -93,7 +91,6 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
         schedule = {offset: i for i, offset in enumerate(args.offsets)}
         center = ModelCenter()
         rng = random.Random(args.seed)
-        review_rng = random.Random(args.seed + 2**32)
         counts = dict(empty=0, filtered=0, rejected=0, accepted=0)
         external = 0.0
         horizon = len(train_idx)
@@ -123,7 +120,7 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                     receiver = schedule.get((step - 1) % args.period + 1)
                     if ready and receiver is not None:
                         event = visit(model, center, receiver, step, rng,
-                                      args.half_life, args.self_score, policy, review_rng)
+                                      args.half_life, args.self_score, policy)
                         counts[event["decision"]] += 1
                         external += 1 - event["self_weight"]
                         event.update(episode=episode + 1, agent=agents[receiver])
@@ -172,11 +169,14 @@ def main() -> None:
     output.mkdir(parents=True)
     relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
                     max_external=args.max_external, tolerance=args.tolerance)
+    competition = dict(trial_ratio=args.trial_ratio, temperature=args.temperature)
     policies = {
         "A": Policy(),
         "B": Policy(trial_ratio=args.trial_ratio),
         "C": Policy(**relative),
-        "D": Policy(**relative, review=True, min_gain=args.min_gain),
+        "C1": Policy(**competition, competition="standardized"),
+        "C2": Policy(**competition, competition="win_rate"),
+        "C3": Policy(**competition, competition="stability"),
     }
     if args.groups:
         (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")

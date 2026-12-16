@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 from statistics import fmean, pstdev
+from typing import Literal
 
 import torch
 
@@ -18,6 +19,35 @@ class Policy:
     max_external: float = 0.1
     tolerance: float = 0.05
     min_gain: float = 0.0
+    competition: Literal["standardized", "win_rate", "stability"] | None = None
+
+
+def competition_weights(peers: list[dict], policy: Policy) -> float:
+    """本地与外部主干共同归一化，写入各来源分数和权重，返回自身权重。
+
+    本地基准贡献为零，胜率基准为 0.5。无外部来源时本地权重为 1。
+    """
+    if policy.competition == "standardized":
+        gains = [0.0, *(p["gain"] for p in peers)]
+        mean, scale = fmean(gains), pstdev(gains) + 1e-8
+        values = [(g - mean) / scale for g in gains]
+    elif policy.competition == "win_rate":
+        values = [0.0, *(p["win_rate"] - 0.5 for p in peers)]
+    elif policy.competition == "stability":
+        values = [0.0, *(p["gain"] / (p["gain_std"] + 1e-8) for p in peers)]
+    else:
+        raise ValueError(f"未知竞争方式 {policy.competition}")
+
+    # 先平移再取指数，防止 C3 在批内波动接近零时溢出。
+    peak = max(values)
+    local = math.exp((values[0] - peak) / policy.temperature)
+    for peer, value in zip(peers, values[1:], strict=True):
+        peer["metric"] = value
+        peer["score"] = math.exp((value - peak) / policy.temperature) * peer["freshness"]
+    total = local + sum(p["score"] for p in peers)
+    for peer in peers:
+        peer["weight"] = peer["score"] / total if total else 0.0
+    return local / total if total else 1.0
 
 
 def trial_backbone(local: Backbone, source: Backbone, ratio: float) -> Backbone:

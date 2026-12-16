@@ -8,7 +8,8 @@ import torch
 
 from flcore.algorithm.IDDPG import IDDPG
 from chinese_run.aggregation import (
-    Policy, mix_backbones, positive_weights, relative_weights, review_gain, trial_backbone,
+    Policy, competition_weights, mix_backbones, positive_weights, relative_weights,
+    review_gain, trial_backbone,
 )
 
 
@@ -43,7 +44,7 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     """上传并用本地 Critic 评估其他快照，返回本次通信记录。
 
     step 和 half_life 均以累计环境步计。self_score 为本地正基准分。
-    调用方保证已开始梯度更新，无候选或无正贡献时保留本地模型。
+    调用方保证已开始梯度更新，无候选时保留本地模型。
     """
     actor = model.actors[index]
     critic = model.critics[index]
@@ -63,17 +64,27 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
         # 临时替换共享层，保留接收方的动作输出层，不改动正在训练的参数。
         trial = trial_backbone(local.backbone, snap.backbone, policy.trial_ratio)
         actions = torch.func.functional_call(actor, trial, (states,))
-        gain = (critic(states, actions) - baseline).mean().item()
+        delta = critic(states, actions) - baseline
+        gain = delta.mean().item()
         if not math.isfinite(gain):
             raise FloatingPointError(f"贡献异常 step={step}, receiver={index}, source={j}")
         age = step - snap.step
         freshness = 2.0 ** (-age / half_life)
-        record["peers"].append(dict(source=j, version=snap.version, upload_step=snap.step,
-                                    age=age, gain=gain, freshness=freshness))
+        peer = dict(source=j, version=snap.version, upload_step=snap.step,
+                    age=age, gain=gain, freshness=freshness)
+        if policy.competition == "win_rate":
+            peer["win_rate"] = (delta > 0).float().mean().item()
+        elif policy.competition == "stability":
+            peer["gain_std"] = delta.std(correction=1 if delta.numel() > 1 else 0).item()
+        record["peers"].append(peer)
 
     entries = record["peers"]
-    weight = (relative_weights(entries, policy) if policy.relative
-              else positive_weights(entries, self_score))
+    if policy.competition:
+        weight = competition_weights(entries, policy)
+    elif policy.relative:
+        weight = relative_weights(entries, policy)
+    else:
+        weight = positive_weights(entries, self_score)
     record["proposed_external"] = 1 - weight
     if weight == 1:
         record["decision"] = "filtered"
