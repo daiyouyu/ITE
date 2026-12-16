@@ -32,7 +32,9 @@ def parse_args() -> argparse.Namespace:
     """检查通信时刻与日期，默认在训练起始日无噪声评估。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C3"],
-                        help="纯缓存年龄与贡献稳定性对照使用 --groups C1 C3，省略时沿用原 A 入口")
+                        help="动作偏移约束组用 --groups C1，省略时沿用原 A 入口")
+    parser.add_argument("--shift-limit", type=float, default=0.01, help="C1 批平均动作平方距离上限")
+    parser.add_argument("--beta-steps", type=int, default=20, help="C1 在 [0,1] 的等分数")
     parser.add_argument("--trial-ratio", type=float, default=0.05)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-external", type=float, default=0.1)
@@ -49,6 +51,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
     args = parser.parse_args()
+    if not math.isfinite(args.shift_limit) or args.shift_limit < 0 or args.beta_steps < 1:
+        parser.error("动作偏移上限必须为有限非负数，网格等分数必须为正整数")
     if args.groups and len(set(args.groups)) != len(args.groups):
         parser.error("实验组不可重复")
     if not (0 < args.trial_ratio < 1 and 0 < args.max_external <= 1):
@@ -149,8 +153,6 @@ def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy
     torch.manual_seed(args.seed)
     print(f"实验 {group} 结果目录 {output}", flush=True)
     config = dict(vars(args), group=group, policy=asdict(policy))
-    if policy.competition == "age_only":
-        config["age_score_scaling"] = "1/N"
     (output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
     metrics = train(args, output, policy)
     result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
@@ -175,7 +177,8 @@ def main() -> None:
         "A": Policy(),
         "B": Policy(trial_ratio=args.trial_ratio),
         "C": Policy(**relative),
-        "C1": Policy(competition="age_only"),
+        "C1": Policy(competition="action_shift", shift_limit=args.shift_limit,
+                     beta_steps=args.beta_steps),
         "C3": Policy(trial_ratio=args.trial_ratio, temperature=args.temperature,
                      competition="stability"),
     }

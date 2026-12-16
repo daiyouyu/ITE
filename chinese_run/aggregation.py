@@ -19,20 +19,46 @@ class Policy:
     max_external: float = 0.1
     tolerance: float = 0.05
     min_gain: float = 0.0
-    competition: Literal["stability", "age_only"] | None = None
+    competition: Literal["stability", "action_shift"] | None = None
+    shift_limit: float = 0.01
+    beta_steps: int = 20
 
 
-def age_weights(peers: list[dict], park_count: int) -> float:
-    """将外部时效分除以含自身的园区总数，再归一化。无候选时本地权重为 1。"""
-    # 初始缓存未填满时也使用固定的系统规模，避免分母随上传顺序变化。
-    if park_count <= len(peers):
-        raise ValueError("园区总数必须包含接收方和全部候选园区")
+@torch.no_grad()
+def constrained_mix(actor: torch.nn.Module, states: torch.Tensor, local: Backbone,
+                    sources: dict[int, Backbone], peers: list[dict],
+                    policy: Policy) -> tuple[Backbone, float, float, int]:
+    """按时效组合外部主干，返回通过动作约束的主干、β、实际偏移和检查次数。
+
+    states 为固定的本地观测批。偏移按样本平均动作向量的平方距离计算。
+    无有效快照或所有正比例均超限时保留原主干。
+    """
+    total = sum(p["freshness"] for p in peers)
     for peer in peers:
-        peer["score"] = peer["freshness"] / park_count
-    total = 1.0 + sum(peer["score"] for peer in peers)
+        peer["score"] = peer["freshness"]
+        peer["external_share"] = peer["score"] / total if total else 0.0
+        peer["weight"] = 0.0
+    if not total:
+        return local, 0.0, 0.0, 0
+
+    external = {name: torch.zeros_like(value) for name, value in local.items()}
     for peer in peers:
-        peer["weight"] = peer["score"] / total
-    return 1.0 / total
+        for name, value in external.items():
+            value.add_(sources[peer["source"]][name], alpha=peer["external_share"])
+    baseline = actor(states)
+    # 非线性网络的动作偏移不一定单调，降序搜索确保取到网格内最大可行比例。
+    for k in range(policy.beta_steps, 0, -1):
+        beta = k / policy.beta_steps
+        candidate = trial_backbone(local, external, beta)
+        actions = torch.func.functional_call(actor, candidate, (states,))
+        shift = (actions - baseline).square().sum(dim=-1).mean().item()
+        if not math.isfinite(shift):
+            raise FloatingPointError(f"动作偏移异常，β={beta}")
+        if shift <= policy.shift_limit:
+            for peer in peers:
+                peer["weight"] = beta * peer["external_share"]
+            return candidate, beta, shift, policy.beta_steps - k + 1
+    return local, 0.0, 0.0, policy.beta_steps
 
 
 def competition_weights(peers: list[dict], policy: Policy) -> float:

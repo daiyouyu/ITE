@@ -8,7 +8,7 @@ import torch
 
 from flcore.algorithm.IDDPG import IDDPG
 from chinese_run.aggregation import (
-    Policy, age_weights, competition_weights, mix_backbones, positive_weights, relative_weights,
+    Policy, constrained_mix, competition_weights, mix_backbones, positive_weights, relative_weights,
     review_gain, trial_backbone,
 )
 
@@ -41,7 +41,7 @@ class ModelCenter:
 def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
           rng: random.Random, half_life: float, self_score: float,
           policy: Policy = Policy(), review_rng: random.Random | None = None) -> dict:
-    """上传快照并按组别聚合，返回本次通信记录。纯年龄组跳过贡献评价。
+    """上传快照并按组别聚合，返回本次通信记录。动作偏移组跳过 Critic 评价。
 
     step 和 half_life 均以累计环境步计。self_score 为本地正基准分。
     调用方保证已开始梯度更新，无候选时保留本地模型。
@@ -52,25 +52,26 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     record = dict(step=step, receiver=index, version=local.version, self_weight=1.0, peers=[],
                   decision="empty", review_gain=None, proposed_external=0.0,
                   competition=policy.competition)
+    constrained = policy.competition == "action_shift"
+    if constrained:
+        record.update(beta=0.0, action_shift=0.0, checks=0)
     if not peers:
         return record
 
-    age_only = policy.competition == "age_only"
-    if age_only and policy.review:
-        raise ValueError("纯缓存年龄对照不能启用 Critic 复评")
-    if not age_only:
-        # 只有需要评价贡献的组才采样，所有候选共用同一批本地观测。
+    observations = model.replay.sample(model.batch_size, rng=rng)[0]
+    states = torch.as_tensor(observations[:, model._obs_slices[index]],
+                             device=next(actor.parameters()).device)
+    if constrained and policy.review:
+        raise ValueError("动作偏移组不启用 Critic 复评")
+    if not constrained:
         critic = model.critics[index]
-        observations = model.replay.sample(model.batch_size, rng=rng)[0]
-        states = torch.as_tensor(observations[:, model._obs_slices[index]],
-                                 device=next(actor.parameters()).device)
         baseline = critic(states, actor(states))
     for j, snap in peers.items():
         age = step - snap.step
         peer = dict(source=j, version=snap.version, upload_step=snap.step,
                     age=age, freshness=2.0 ** (-age / half_life))
         record["peers"].append(peer)
-        if age_only:
+        if constrained:
             continue
         # 临时替换共享层，保留接收方的动作输出层，不改动正在训练的参数。
         trial = trial_backbone(local.backbone, snap.backbone, policy.trial_ratio)
@@ -84,8 +85,13 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
             peer["gain_std"] = delta.std(correction=1 if delta.numel() > 1 else 0).item()
 
     entries = record["peers"]
-    if age_only:
-        weight = age_weights(entries, model.n_agents)
+    sources = {j: s.backbone for j, s in peers.items()}
+    if constrained:
+        candidate, beta, shift, checks = constrained_mix(
+            actor, states, local.backbone, sources, entries, policy,
+        )
+        record.update(beta=beta, action_shift=shift, checks=checks)
+        weight = 1.0 - beta
     elif policy.competition:
         weight = competition_weights(entries, policy)
     elif policy.relative:
@@ -96,8 +102,8 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     if weight == 1:
         record["decision"] = "filtered"
         return record
-    candidate = mix_backbones(local.backbone, {j: s.backbone for j, s in peers.items()},
-                              entries, weight)
+    if not constrained:
+        candidate = mix_backbones(local.backbone, sources, entries, weight)
     if policy.review:
         if review_rng is None:
             raise ValueError("复评需要独立随机源")
