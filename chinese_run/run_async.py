@@ -31,8 +31,9 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 def parse_args() -> argparse.Namespace:
     """检查通信时刻与日期，默认在训练起始日无噪声评估。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--groups", nargs="+", choices=["A", "B", "C", "C1", "C3"],
-                        help="动作偏移约束组用 --groups C1，省略时沿用原 A 入口")
+    parser.add_argument("--groups", nargs="+",
+                        choices=["Async-FedAvg", "Async-Age", "A", "B", "C", "C1", "C3"],
+                        help="异步基线用 --groups Async-FedAvg Async-Age，省略时沿用原 A 入口")
     parser.add_argument("--shift-limit", type=float, default=0.01, help="C1 批平均动作平方距离上限")
     parser.add_argument("--beta-steps", type=int, default=20, help="C1 在 [0,1] 的等分数")
     parser.add_argument("--trial-ratio", type=float, default=0.05)
@@ -174,6 +175,8 @@ def main() -> None:
     relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
                     max_external=args.max_external, tolerance=args.tolerance)
     policies = {
+        "Async-FedAvg": Policy(competition="equal"),
+        "Async-Age": Policy(competition="age_only"),
         "A": Policy(),
         "B": Policy(trial_ratio=args.trial_ratio),
         "C": Policy(**relative),

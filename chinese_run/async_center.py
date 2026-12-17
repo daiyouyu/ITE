@@ -8,7 +8,8 @@ import torch
 
 from flcore.algorithm.IDDPG import IDDPG
 from chinese_run.aggregation import (
-    Policy, constrained_mix, competition_weights, mix_backbones, positive_weights, relative_weights,
+    Policy, baseline_weights, constrained_mix, competition_weights, mix_backbones,
+    positive_weights, relative_weights,
     review_gain, trial_backbone,
 )
 
@@ -58,12 +59,15 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
     if not peers:
         return record
 
-    observations = model.replay.sample(model.batch_size, rng=rng)[0]
-    states = torch.as_tensor(observations[:, model._obs_slices[index]],
-                             device=next(actor.parameters()).device)
-    if constrained and policy.review:
-        raise ValueError("动作偏移组不启用 Critic 复评")
-    if not constrained:
+    simple = policy.competition in ("equal", "age_only")
+    if (simple or constrained) and policy.review:
+        raise ValueError("异步基线与动作偏移组不启用 Critic 复评")
+    # 两个基线仅依赖快照元信息，通信时不额外采样或执行网络推理。
+    if not simple:
+        observations = model.replay.sample(model.batch_size, rng=rng)[0]
+        states = torch.as_tensor(observations[:, model._obs_slices[index]],
+                                 device=next(actor.parameters()).device)
+    if not (simple or constrained):
         critic = model.critics[index]
         baseline = critic(states, actor(states))
     for j, snap in peers.items():
@@ -71,7 +75,7 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
         peer = dict(source=j, version=snap.version, upload_step=snap.step,
                     age=age, freshness=2.0 ** (-age / half_life))
         record["peers"].append(peer)
-        if constrained:
+        if simple or constrained:
             continue
         # 临时替换共享层，保留接收方的动作输出层，不改动正在训练的参数。
         trial = trial_backbone(local.backbone, snap.backbone, policy.trial_ratio)
@@ -86,7 +90,9 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
 
     entries = record["peers"]
     sources = {j: s.backbone for j, s in peers.items()}
-    if constrained:
+    if simple:
+        weight = baseline_weights(entries, use_age=policy.competition == "age_only")
+    elif constrained:
         candidate, beta, shift, checks = constrained_mix(
             actor, states, local.backbone, sources, entries, policy,
         )

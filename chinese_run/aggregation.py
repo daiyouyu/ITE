@@ -19,9 +19,20 @@ class Policy:
     max_external: float = 0.1
     tolerance: float = 0.05
     min_gain: float = 0.0
-    competition: Literal["stability", "action_shift"] | None = None
+    competition: Literal["stability", "action_shift", "equal", "age_only"] | None = None
     shift_limit: float = 0.01
     beta_steps: int = 20
+
+
+def baseline_weights(peers: list[dict], *, use_age: bool) -> float:
+    """给可用快照分配等权或时效权重，返回本地权重。无外部快照时返回 1。"""
+    # 自身得分固定为 1，缓存未填满时不为缺席园区预留份额。
+    for peer in peers:
+        peer["score"] = peer["freshness"] if use_age else 1.0
+    total = 1.0 + sum(peer["score"] for peer in peers)
+    for peer in peers:
+        peer["weight"] = peer["score"] / total
+    return 1.0 / total
 
 
 @torch.no_grad()
