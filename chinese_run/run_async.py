@@ -36,11 +36,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=2, help="最多同时训练的实验组数，设为 1 串行运行")
     parser.add_argument("--groups", nargs="+",
                         choices=["Async-FedAvg", "Async-Age", "Async-Rate", "Async-Comp",
-                                 "Async-RateComp", "A", "B"],
-                        default=["Async-Rate", "Async-Comp"], help="默认运行演化速率组和轨迹补偿组")
+                                 "Async-AdaptiveComp", "Async-RelativeRate", "A", "B"],
+                        help="默认运行自适应补偿和相对速率两组")
     parser.add_argument("--alpha", type=float, default=10.0, help="相对漂移衰减系数")
     parser.add_argument("--smoothing", type=float, default=0.9, help="速率滑动平均的历史权重")
-    parser.add_argument("--gamma", type=float, default=0.5, help="轨迹外推系数")
+    coefficients = parser.add_mutually_exclusive_group()
+    coefficients.add_argument("--gamma", type=float, help="Async-Comp 单个固定系数，默认 0.5")
+    coefficients.add_argument("--gammas", nargs="+", type=float, help="为 Async-Comp 批量比较固定系数")
     parser.add_argument("--trial-ratio", type=float, default=0.05, help="仅旧 B 组使用")
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=0)
@@ -54,6 +56,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
     args = parser.parse_args()
+    if args.groups is None:
+        args.groups = ["Async-Comp"] if args.gammas or args.gamma is not None else [
+            "Async-AdaptiveComp", "Async-RelativeRate"
+        ]
+    if args.gamma is None:
+        args.gamma = 0.5
+    if args.gammas:
+        if "Async-Comp" not in args.groups:
+            parser.error("--gammas 需要包含 Async-Comp")
+        if len(set(args.gammas)) != len(args.gammas) or not all(0 <= g <= 1 for g in args.gammas):
+            parser.error("--gammas 必须为 [0,1] 内互不重复的数值")
     if args.workers < 1:
         parser.error("--workers 必须为正整数")
     if not math.isfinite(args.alpha) or args.alpha < 0:
@@ -165,7 +178,8 @@ def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy
                                    federated=True, algorithm="IDDPG")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[{group}] {args.eval_date} 评估日系统成本 {result['system_cost_cny']:.2f} CNY", flush=True)
-    return dict(group=group, seed=args.seed, system_cost_cny=result["system_cost_cny"],
+    fixed_gamma = args.gamma if policy.compensate and not policy.adaptive else None
+    return dict(group=group, seed=args.seed, gamma=fixed_gamma, system_cost_cny=result["system_cost_cny"],
                 carbon_cost_cny=result["system_carbon_cost_cny"], **metrics,
                 **result["park_costs_cny"])
 
@@ -184,8 +198,6 @@ def main() -> None:
     """按实验组分配进程，组内沿用原训练与通信调度。"""
     args = parse_args()
     os.chdir(ROOT)
-    groups = args.groups
-    workers = min(args.workers, len(groups))
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
     policies = {
@@ -193,16 +205,25 @@ def main() -> None:
         "Async-Age": Policy(),
         "Async-Rate": Policy(weighting="rate"),
         "Async-Comp": Policy(compensate=True),
-        "Async-RateComp": Policy(weighting="rate", compensate=True),
+        "Async-AdaptiveComp": Policy(compensate=True, adaptive=True),
+        "Async-RelativeRate": Policy(weighting="relative_rate"),
         "A": Policy(weighting="legacy"),
         "B": Policy(weighting="legacy", trial_ratio=args.trial_ratio),
     }
     (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
     jobs = {}
-    for group in groups:
-        directory = output / group
-        directory.mkdir()
-        jobs[group] = (args, directory, group, policies[group])
+    for group in args.groups:
+        sweep = group == "Async-Comp" and args.gammas is not None
+        for gamma in args.gammas if sweep else [args.gamma]:
+            # 每个系数单独复制配置，避免多进程排队时共用最后一个参数值。
+            run_args = argparse.Namespace(**vars(args))
+            run_args.gamma = gamma
+            name = f"{group}-g{gamma}" if sweep else group
+            directory = output / name
+            directory.mkdir()
+            jobs[name] = (run_args, directory, name, policies[group])
+    groups = list(jobs)
+    workers = min(args.workers, len(groups))
     rows = {}
     if workers == 1:
         for group in groups:

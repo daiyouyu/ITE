@@ -8,7 +8,8 @@ import torch
 
 from flcore.algorithm.IDDPG import IDDPG
 from chinese_run.aggregation import (
-    Policy, compensate_backbone, evolution_rate, mix_backbones, normalize_weights, trial_backbone,
+    Policy, compensate_backbone, direction_cosine, evolution_rate, mix_backbones, normalize_weights,
+    trial_backbone,
 )
 
 
@@ -19,6 +20,7 @@ class Snapshot:
     backbone: dict[str, torch.Tensor]
     rate: float | None = None
     ema_rate: float | None = None
+    cosine: float | None = None
 
 
 class ModelCenter:
@@ -36,19 +38,23 @@ class ModelCenter:
         backbone = {
             name: p.detach().clone() for name, p in actor.named_parameters() if id(p) in shared
         }
-        rate = ema_rate = None
-        if previous and (self.policy.weighting == "rate" or self.policy.compensate):
-            self.previous[index] = previous
+        rate = ema_rate = cosine = None
+        use_rate = self.policy.weighting in ("rate", "relative_rate")
+        if previous and (use_rate or self.policy.compensate):
             interval = step - previous.step
             if interval <= 0:
                 raise ValueError(f"园区 {index} 上传时间未递增，step={step}")
-            if self.policy.weighting == "rate":
+            if self.policy.adaptive and index in self.previous:
+                # 新版到达时三版同时可用，计算后仅保留余弦和最近两版。
+                cosine = direction_cosine(self.previous[index].backbone, previous.backbone, backbone)
+            if use_rate:
                 rate = evolution_rate(previous.backbone, backbone, interval)
                 # 首个有效间隔直接初始化，避免用零速率低估早期变化。
                 ema_rate = rate if previous.ema_rate is None else (
                     self.smoothing * previous.ema_rate + (1 - self.smoothing) * rate
                 )
-        snapshot = Snapshot(step, version, backbone, rate, ema_rate)
+            self.previous[index] = previous
+        snapshot = Snapshot(step, version, backbone, rate, ema_rate, cosine)
         self.latest[index] = snapshot
         return snapshot
 
@@ -79,6 +85,12 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
                                  device=next(actor.parameters()).device)
         critic = model.critics[index]
         baseline = critic(states, actor(states))
+    mean_rate = None
+    if policy.weighting == "relative_rate":
+        # 包含本次上传的接收方。未形成首个有效间隔的园区不按零速率计入。
+        rates = [s.ema_rate for s in center.latest.values() if s.ema_rate is not None]
+        mean_rate = math.fsum(rates) / len(rates) if rates else None
+        record["mean_rate"] = mean_rate
     sources = {}
     for j, snap in peers.items():
         age = step - snap.step
@@ -98,9 +110,20 @@ def visit(model: IDDPG, center: ModelCenter, index: int, step: int,
             peer.update(rate=snap.rate, ema_rate=snap.ema_rate, drift=drift)
             if drift is not None:
                 peer["score"] = math.exp(-alpha * drift)
+        elif policy.weighting == "relative_rate":
+            ratio = 1.0
+            if snap.ema_rate is not None and mean_rate is not None:
+                ratio = (snap.ema_rate + 1e-8) / (mean_rate + 1e-8)
+            peer.update(rate=snap.rate, ema_rate=snap.ema_rate, relative_rate=ratio,
+                        score=2.0 ** (-age / half_life * ratio))
         if policy.compensate:
+            coefficient = gamma
+            if policy.adaptive:
+                coefficient = max(0.0, snap.cosine or 0.0)
+                peer["cosine"] = snap.cosine
+            peer["gamma"] = coefficient
             # 最多外推一次历史增量，避免长时间缺席导致无界放大。
-            factor = min(1.0, gamma * age / interval) if previous else 0.0
+            factor = min(1.0, coefficient * age / interval) if previous else 0.0
             peer["factor"] = factor
             if previous:
                 sources[j] = compensate_backbone(previous.backbone, snap.backbone, factor)
