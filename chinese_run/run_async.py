@@ -35,14 +35,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=2, help="最多同时训练的实验组数，设为 1 串行运行")
     parser.add_argument("--groups", nargs="+",
-                        choices=["Async-FedAvg", "Async-Age", "A", "B", "C", "C1", "C3"],
-                        help="异步基线用 --groups Async-FedAvg Async-Age，省略时沿用原 A 入口")
-    parser.add_argument("--shift-limit", type=float, default=0.01, help="C1 批平均动作平方距离上限")
-    parser.add_argument("--beta-steps", type=int, default=20, help="C1 在 [0,1] 的等分数")
-    parser.add_argument("--trial-ratio", type=float, default=0.05)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--max-external", type=float, default=0.1)
-    parser.add_argument("--tolerance", type=float, default=0.05)
+                        choices=["Async-FedAvg", "Async-Age", "Async-Rate", "Async-Comp",
+                                 "Async-RateComp", "A", "B"],
+                        default=["Async-Rate", "Async-Comp"], help="默认运行演化速率组和轨迹补偿组")
+    parser.add_argument("--alpha", type=float, default=10.0, help="相对漂移衰减系数")
+    parser.add_argument("--smoothing", type=float, default=0.9, help="速率滑动平均的历史权重")
+    parser.add_argument("--gamma", type=float, default=0.5, help="轨迹外推系数")
+    parser.add_argument("--trial-ratio", type=float, default=0.05, help="仅旧 B 组使用")
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-days", type=int, default=1)
@@ -57,14 +56,14 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers 必须为正整数")
-    if not math.isfinite(args.shift_limit) or args.shift_limit < 0 or args.beta_steps < 1:
-        parser.error("动作偏移上限必须为有限非负数，网格等分数必须为正整数")
-    if args.groups and len(set(args.groups)) != len(args.groups):
+    if not math.isfinite(args.alpha) or args.alpha < 0:
+        parser.error("--alpha 必须为有限非负数")
+    if not 0 <= args.smoothing < 1 or not 0 <= args.gamma <= 1:
+        parser.error("--smoothing 应在 [0,1)，--gamma 应在 [0,1]")
+    if len(set(args.groups)) != len(args.groups):
         parser.error("实验组不可重复")
-    if not (0 < args.trial_ratio < 1 and 0 < args.max_external <= 1):
-        parser.error("试聚合比例应在 (0,1)，外部权重上限应在 (0,1]")
-    if not all(math.isfinite(x) and x > 0 for x in (args.temperature, args.tolerance)):
-        parser.error("温度与负贡献容忍度必须为有限正数")
+    if not 0 < args.trial_ratio < 1:
+        parser.error("试聚合比例应在 (0,1)")
     if min(args.epochs, args.train_days) < 1 or not 0 <= args.seed < 2**32:
         parser.error("训练回合和天数须为正，种子须在 0 到 2^32-1 之间")
     if len(set(args.offsets)) != 4 or not all(1 <= n <= args.period for n in args.offsets):
@@ -99,7 +98,7 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                       action_names=[env.envs[a].action_names for a in agents])
         save_action_config(output, env)
         schedule = {offset: i for i, offset in enumerate(args.offsets)}
-        center = ModelCenter()
+        center = ModelCenter(policy, args.smoothing)
         rng = random.Random(args.seed)
         counts = dict(empty=0, filtered=0, rejected=0, accepted=0)
         external = 0.0
@@ -126,11 +125,11 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                     if step % 3 == 0:
                         model.update(record_descriptors=False)
                         ready = model.replay.size() >= model.batch_size
-                    # 等第一次有效更新后才开始通信，避免未训练的 Critic 决定权重。
+                    # 等第一次有效更新后才开始通信，保持各组的首次访问时刻一致。
                     receiver = schedule.get((step - 1) % args.period + 1)
                     if ready and receiver is not None:
                         event = visit(model, center, receiver, step, rng,
-                                      args.half_life, args.self_score, policy)
+                                      args.half_life, args.self_score, args.alpha, args.gamma)
                         counts[event["decision"]] += 1
                         external += 1 - event["self_weight"]
                         event.update(episode=episode + 1, agent=agents[receiver])
@@ -185,30 +184,24 @@ def main() -> None:
     """按实验组分配进程，组内沿用原训练与通信调度。"""
     args = parse_args()
     os.chdir(ROOT)
-    groups = args.groups or ["A"]
+    groups = args.groups
     workers = min(args.workers, len(groups))
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
-    relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
-                    max_external=args.max_external, tolerance=args.tolerance)
     policies = {
-        "Async-FedAvg": Policy(competition="equal"),
-        "Async-Age": Policy(competition="age_only"),
-        "A": Policy(),
-        "B": Policy(trial_ratio=args.trial_ratio),
-        "C": Policy(**relative),
-        "C1": Policy(competition="action_shift", shift_limit=args.shift_limit,
-                     beta_steps=args.beta_steps),
-        "C3": Policy(trial_ratio=args.trial_ratio, temperature=args.temperature,
-                     competition="stability"),
+        "Async-FedAvg": Policy(weighting="equal"),
+        "Async-Age": Policy(),
+        "Async-Rate": Policy(weighting="rate"),
+        "Async-Comp": Policy(compensate=True),
+        "Async-RateComp": Policy(weighting="rate", compensate=True),
+        "A": Policy(weighting="legacy"),
+        "B": Policy(weighting="legacy", trial_ratio=args.trial_ratio),
     }
-    if args.groups:
-        (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
+    (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
     jobs = {}
     for group in groups:
-        directory = output / group if args.groups else output
-        if args.groups:
-            directory.mkdir()
+        directory = output / group
+        directory.mkdir()
         jobs[group] = (args, directory, group, policies[group])
     rows = {}
     if workers == 1:
