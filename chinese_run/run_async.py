@@ -1,10 +1,12 @@
 """沿用异构 IDDPG 训练环境，仅将联邦通信改为各园区错峰访问模型中心。"""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 from dataclasses import asdict
 import json
 import math
+import multiprocessing
 import os
 import random
 import sys
@@ -31,6 +33,7 @@ from flcore.utils.dispatch_evaluation import evaluate_training_day
 def parse_args() -> argparse.Namespace:
     """检查通信时刻与日期，默认在训练起始日无噪声评估。"""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=int, default=2, help="最多同时训练的实验组数，设为 1 串行运行")
     parser.add_argument("--groups", nargs="+",
                         choices=["Async-FedAvg", "Async-Age", "A", "B", "C", "C1", "C3"],
                         help="异步基线用 --groups Async-FedAvg Async-Age，省略时沿用原 A 入口")
@@ -52,6 +55,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers 必须为正整数")
     if not math.isfinite(args.shift_limit) or args.shift_limit < 0 or args.beta_steps < 1:
         parser.error("动作偏移上限必须为有限非负数，网格等分数必须为正整数")
     if args.groups and len(set(args.groups)) != len(args.groups):
@@ -134,9 +139,9 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                         break
                 rewards[:, episode] = rewards[:, episode] / (t + 1) * 24
                 if (episode + 1) % 100 == 0 or episode + 1 == args.epochs:
-                    print(f"回合 {episode + 1}/{args.epochs}，累计步数 {step}", flush=True)
+                    print(f"[{output.name}] 回合 {episode + 1}/{args.epochs}，累计步数 {step}", flush=True)
         if len(center.latest) < 2:
-            print("本次训练不足以评估其他园区，请增加回合数")
+            print(f"[{output.name}] 本次训练不足以评估其他园区，请增加回合数")
         model.save_to_directory(str(output / "models"), fed=True)
         np.savez(output / "rewards.npz", rewards=rewards)
         visits = sum(counts.values())
@@ -149,27 +154,39 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
 
 def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy) -> dict:
     """每组重置随机源、缓存和网络，保存独立结果并返回汇总行。"""
+    torch.set_num_threads(1)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    print(f"实验 {group} 结果目录 {output}", flush=True)
+    print(f"[{group}] PID={os.getpid()} 结果目录 {output}", flush=True)
     config = dict(vars(args), group=group, policy=asdict(policy))
     (output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
     metrics = train(args, output, policy)
     result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
                                    federated=True, algorithm="IDDPG")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(f"{args.eval_date} 评估日系统成本 {result['system_cost_cny']:.2f} CNY")
+    print(f"[{group}] {args.eval_date} 评估日系统成本 {result['system_cost_cny']:.2f} CNY", flush=True)
     return dict(group=group, seed=args.seed, system_cost_cny=result["system_cost_cny"],
                 carbon_cost_cny=result["system_carbon_cost_cny"], **metrics,
                 **result["park_costs_cny"])
 
 
+def save_summary(output: Path, groups: list[str], rows: dict[str, dict]) -> None:
+    """主进程按指定组序写入已完成的结果，跳过尚未返回的实验组。"""
+    temporary = output / "summary.csv.tmp"
+    with temporary.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(next(iter(rows.values()))))
+        writer.writeheader()
+        writer.writerows(rows[group] for group in groups if group in rows)
+    temporary.replace(output / "summary.csv")
+
+
 def main() -> None:
-    """集中组装消融策略，按用户指定顺序运行，每组完成后立即保存汇总。"""
+    """按实验组分配进程，组内沿用原训练与通信调度。"""
     args = parse_args()
     os.chdir(ROOT)
-    torch.set_num_threads(1)
+    groups = args.groups or ["A"]
+    workers = min(args.workers, len(groups))
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
     relative = dict(trial_ratio=args.trial_ratio, relative=True, temperature=args.temperature,
@@ -187,17 +204,35 @@ def main() -> None:
     }
     if args.groups:
         (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
-    for group in args.groups or ["A"]:
-        directory = output
+    jobs = {}
+    for group in groups:
+        directory = output / group if args.groups else output
         if args.groups:
-            directory = output / group
             directory.mkdir()
-        row = run_group(args, directory, group, policies[group])
-        with (output / "summary.csv").open("a", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(row))
-            if not stream.tell():
-                writer.writeheader()
-            writer.writerow(row)
+        jobs[group] = (args, directory, group, policies[group])
+    rows = {}
+    if workers == 1:
+        for group in groups:
+            rows[group] = run_group(*jobs[group])
+            save_summary(output, groups, rows)
+        return
+
+    # 使用 spawn，避免子进程继承已初始化的 CUDA 上下文。
+    failures = []
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = {pool.submit(run_group, *job): group for group, job in jobs.items()}
+        for future in as_completed(pending):
+            group = pending[future]
+            try:
+                rows[group] = future.result()
+            except Exception as exc:
+                print(f"[{group}] 训练或评估失败 {exc}", file=sys.stderr, flush=True)
+                failures.append((group, exc))
+                continue
+            save_summary(output, groups, rows)
+    if failures:
+        names = ", ".join(group for group, _ in failures)
+        raise RuntimeError(f"以下实验组运行失败 {names}") from failures[0][1]
 
 
 if __name__ == "__main__":
