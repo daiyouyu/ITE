@@ -23,12 +23,16 @@ class Actor(nn.Module):
         return self.foot(self.base(self.layer_norm(hidden[-1])))
 
 
-class GRUDDPG:
+class RecurrentDDPG:
+    """时序 Actor 共用的回放、探索和单步 MLP Critic 更新逻辑。"""
+
+    actor_cls: type[nn.Module]
+
     def __init__(self, obs_dim: int, action_dim: int, device: torch.device,
                  lr_actor: float, lr_critic: float, gamma: float, tau: float,
                  batch_size: int, buffer_size: int, sequence_length: int):
         self.device = device
-        self.actor = Actor(obs_dim, action_dim).to(device)
+        self.actor = self.actor_cls(obs_dim, action_dim).to(device)
         self.critic = Critic(obs_dim, action_dim).to(device)
         self.target_actor = deepcopy(self.actor)
         self.target_critic = deepcopy(self.critic)
@@ -98,3 +102,7 @@ class GRUDDPG:
                 for param, target_param in zip(source.parameters(), dest.parameters()):
                     target_param.lerp_(param, self.tau)
         self.updates += 1
+
+
+class GRUDDPG(RecurrentDDPG):
+    actor_cls = Actor
