@@ -62,6 +62,7 @@ def main() -> None:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"device:{device}")
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     data_dir = ROOT / "data/IES_data"
@@ -93,6 +94,7 @@ def main() -> None:
     output = ROOT / "result/single_contribution" / f"park{args.park}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     output.mkdir(parents=True)
     config = dict(vars(args), **params, warmup=warmup, update_interval=2, updates=model.updates,
+                  actor_type="GRU", critic_type="MLP",
                   scales=scales, actions=env.action_names, obs_dim=env.observation_space.shape[0],
                   device=str(device), test_daily_reward=test_reward)
     (output / "config.json").write_text(json.dumps(config, indent=2), encoding="utf8")

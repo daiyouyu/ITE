@@ -6,6 +6,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from flcore.Model import Critic
+
 
 class Actor(nn.Module):
     def __init__(self, obs_dim: int, action_dim: int):
@@ -19,19 +21,6 @@ class Actor(nn.Module):
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         _, hidden = self.head(obs)
         return self.foot(self.base(self.layer_norm(hidden[-1])))
-
-
-class Critic(nn.Module):
-    def __init__(self, obs_dim: int, action_dim: int):
-        super().__init__()
-        self.gru = nn.GRU(obs_dim + action_dim, 256, batch_first=True)
-        self.layer_norm = nn.LayerNorm(256)
-        self.net = nn.Sequential(nn.Linear(256, 256), nn.Linear(256, 256),
-                                 nn.ReLU(), nn.Linear(256, 1))
-
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        _, hidden = self.gru(torch.cat((obs, actions), dim=-1))
-        return self.net(self.layer_norm(hidden[-1]))
 
 
 class GRUDDPG:
@@ -84,24 +73,23 @@ class GRUDDPG:
         return action.clip(-1., 1.)
 
     def update(self) -> None:
-        """样本充足后更新双网络和软目标，历史动作保持为实际执行值。"""
+        """Actor 读取完整观测序列，MLP Critic 只评估窗口末步的状态和动作。"""
         if self.size < max(self.batch_size, self.length) or not any(
                 len(ep) >= self.length for ep in reversed(self.episodes)):
             return
         obs, actions, rewards, next_obs, dones = self.sample()
+        state = obs[:, -1]
         with torch.no_grad():
-            next_action = self.target_actor(next_obs).unsqueeze(1)
-            shifted = torch.cat((actions[:, 1:], next_action), dim=1)
-            future = self.target_critic(next_obs, shifted)
+            next_action = self.target_actor(next_obs)
+            future = self.target_critic(next_obs[:, -1], next_action)
             target = rewards[:, -1:] + self.gamma * (1 - dones[:, -1:]) * future
 
-        loss = nn.functional.mse_loss(self.critic(obs, actions), target)
+        loss = nn.functional.mse_loss(self.critic(state, actions[:, -1]), target)
         self.critic_opt.zero_grad()
         loss.backward()
         self.critic_opt.step()
 
-        policy = torch.cat((actions[:, :-1], self.actor(obs).unsqueeze(1)), dim=1)
-        actor_loss = -self.critic(obs, policy).mean()
+        actor_loss = -self.critic(state, self.actor(obs)).mean()
         self.actor_opt.zero_grad()
         actor_loss.backward()
         self.actor_opt.step()
