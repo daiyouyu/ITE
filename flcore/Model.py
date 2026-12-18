@@ -35,6 +35,35 @@ class Actor(nn.Module):
         out = self.foot(out)
         return out
 
+class GRU_Actor(nn.Module):
+    def __init__(self, 
+                 obs_dim, 
+                 action_dim,
+                 hidden_dim:int=128,
+        ):
+        super().__init__()
+        self.head = nn.GRU(obs_dim, hidden_dim, batch_first=True)
+        self.layer_norm = nn.LayerNorm(hidden_dim)
+        self.base = nn.Sequential(
+            nn.Linear(hidden_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.ReLU(),
+            nn.Linear(128, action_dim),
+        )
+        self.foot = nn.Sequential(
+            nn.Tanh()
+        )
+
+    def forward(self, obs):
+        out, hn = self.head(obs)
+        # 我们只关心最后一个时间步的输出
+        out = hn[-1]
+        out = self.layer_norm(out)
+        out = self.base(out)
+        out = self.foot(out)
+        return out
+
 
 class StructuredCentralizedActor(nn.Module):
     """

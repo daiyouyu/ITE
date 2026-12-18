@@ -796,7 +796,7 @@ def test_model_and_plot(algo: str = "iddpg",
 
     hes_agents = {aid for aid in agents if "HES" in test_env.envs[aid].action_names}
     combined_grid_path = plot_daily_stack_per_agent_combined(
-        per, save_path=f"{savefile}/daily_agents_combined_Fed{effective_fed}.png",
+        per, save_path=f"{savefile}/daily_agents_combined_Fed{effective_fed}.pdf",
         hes_agents=hes_agents,
     )
 

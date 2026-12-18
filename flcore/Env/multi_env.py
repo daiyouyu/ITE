@@ -293,34 +293,6 @@ class BatteryEnvSingle(gym.Env):
         self._t += 1
         done = (self._t >= self.episode_len)
 
-        # === 子环境决定：是否售电 / 售电报价（成本×1.1） / 购买外部电价 ===
-        # 单位成本近似：以“用于供电的出力”作为分母做加权
-        p_dis = max(0.0, -self.P_es) + self.P_fc_e
-        gen = max(0.0, P_boiler_e) + max(0.0, P_CHP_e)  # 锅炉出力
-        R_gen = max(0.0, R)
-        R_cost = max(0.0, R_gen * 5)
-        denom = max(1e-9, p_dis + gen + R_gen)
-
-        a_sell = float(controls["sell"])
-        a_buy = float(controls["buy"])
-        # 供需声明（MW）
-        demand_MW = max(0.0, net_power)  # >0 需要购电
-        offer_MW = max(0.0, -net_power) * 0.8  # <0 可对外售电
-        # 当没有有效“可供电能”时，直接声明不卖，避免 unit_cost 除 0
-        if offer_MW <= 1e-6 or denom <= 1e-3:
-            ask_price = None
-        else:
-            # 单位成本：$/MWh，防爆夹紧（也可用 P 的区间）
-            unit_cost = (soc_cost + h2_cost + boiler_cost + R_cost) / max(1e-3, denom)
-            markup = 1.0 + 0.5 * (a_sell + 1.0) / 2.0  # 1.0~1.5
-            ask_price = float(np.clip(unit_cost * markup, 0.2 * P, 1.5 * P))
-
-        if demand_MW <= 1e-6:
-            need_price = None  # 外部电网价格（$/MWh），作为保底补足价
-        else:
-            markup = 0.8 * (a_buy + 1.0) / 2.0
-            need_price = float(np.clip(P * markup, 0.0, P))
-
         obs_next = self._make_obs()
         info = {
             "G_demand": G_L,
@@ -355,13 +327,47 @@ class BatteryEnvSingle(gym.Env):
             "soc_cost": soc_cost,
             "boiler_cost": boiler_cost,
             "local_cost": local_cost,  # 便于协调器直接叠加
+            "co2_cost": co2_cost
+        }
+        # 独立园区只执行设备调度，不生成供需申报和报价。
+        if "sell" not in controls and "buy" not in controls:
+            return obs_next, float(reward_placeholder), bool(done), False, info
+
+        # === 子环境决定：是否售电 / 售电报价（成本×1.1） / 购买外部电价 ===
+        # 单位成本近似：以“用于供电的出力”作为分母做加权
+        p_dis = max(0.0, -self.P_es) + self.P_fc_e
+        gen = max(0.0, P_boiler_e) + max(0.0, P_CHP_e)  # 锅炉出力
+        R_gen = max(0.0, R)
+        R_cost = max(0.0, R_gen * 5)
+        denom = max(1e-9, p_dis + gen + R_gen)
+
+        a_sell = float(controls["sell"])
+        a_buy = float(controls["buy"])
+        # 供需声明（MW）
+        demand_MW = max(0.0, net_power)  # >0 需要购电
+        offer_MW = max(0.0, -net_power) * 0.8  # <0 可对外售电
+        # 当没有有效“可供电能”时，直接声明不卖，避免 unit_cost 除 0
+        if offer_MW <= 1e-6 or denom <= 1e-3:
+            ask_price = None
+        else:
+            # 单位成本：$/MWh，防爆夹紧（也可用 P 的区间）
+            unit_cost = (soc_cost + h2_cost + boiler_cost + R_cost) / max(1e-3, denom)
+            markup = 1.0 + 0.5 * (a_sell + 1.0) / 2.0  # 1.0~1.5
+            ask_price = float(np.clip(unit_cost * markup, 0.2 * P, 1.5 * P))
+
+        if demand_MW <= 1e-6:
+            need_price = None  # 外部电网价格（$/MWh），作为保底补足价
+        else:
+            markup = 0.8 * (a_buy + 1.0) / 2.0
+            need_price = float(np.clip(P * markup, 0.0, P))
+
+        info.update({
             # === 市场撮合所需 ===
             "offer_MW": offer_MW,  # 可售电量（MW）
             "ask_price": ask_price,  # 售电报价（$/MWh）
             "need_price": need_price,
             "demand_MW": demand_MW,  # 购电需求（MW）
-            "co2_cost": co2_cost
-        }
+        })
         return obs_next, float(reward_placeholder), bool(done), False, info
 
     def _soc_block(self, a: float) -> None:

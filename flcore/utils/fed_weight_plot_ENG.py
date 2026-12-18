@@ -11,8 +11,8 @@ import numpy as np
 RESULT_ROOT = Path(__file__).resolve().parents[2] / "result"
 OUTPUT_RESULT_PATH = RESULT_ROOT / "fed_weights"
 DEFAULT_SEED_DIR = RESULT_ROOT / "heterogeneous_dsfa" / "20261127_213328_078989" / "seed_0"
-DEFAULT_DSFA = DEFAULT_SEED_DIR / "AllDSFA" / "fed_weights.npz"
-DEFAULT_ALLDSFA = DEFAULT_SEED_DIR / "HeterogeneousDSFA" / "fed_weights.npz"
+DEFAULT_DSFA = DEFAULT_SEED_DIR / "HeterogeneousDSFA" / "fed_weights.npz"
+DEFAULT_ALLDSFA = DEFAULT_SEED_DIR / "AllDSFA" / "fed_weights.npz"
 PLOT_METHOD_LABELS = {"HeterogeneousDSFA": "ASA", "AllDSFA": "AllASA"}
 
 
@@ -56,11 +56,11 @@ def plot_comparison(
     dsfa_label: str = "DSFA",
     all_dsfa_label: str = "AllDSFA",
 ) -> plt.Figure:
-    """生成上下排列的变化热图与后期点图，仅保存 PNG。
+    """生成上下排列的变化热图与后期点图，并保存 PDF。
 
     热图展示 IES4 的 W41、W44；点图展示 W41、W42、W43、W44。
     热图取每 200 个 episode 的原始权重的极差（最大值减最小值），尾窗按实际样本计算。
-    两种方法使用相同的完整线性色阶；下方指标由原始差分计算。
+    下方指标只对末段窗口内相邻记录作差，至少需要两组权重。
     episodes 指定横轴轮次，省略时从 0 开始编号。
     """
     if dsfa.shape != all_dsfa.shape or dsfa.ndim != 2 or dsfa.shape[1] != 4:
@@ -73,8 +73,8 @@ def plot_comparison(
     start = int(rounds * (1 - late_fraction))
     if rounds - start < 2:
         raise ValueError("后期区间至少需要两个轮次")
-    changes = [np.diff(values, axis=0) for values in (dsfa, all_dsfa)]
-    metrics = np.array([np.abs(delta[start:]).mean(axis=0) for delta in changes])
+    changes = [np.diff(values[start:], axis=0) for values in (dsfa, all_dsfa)]
+    metrics = np.array([np.abs(delta).mean(axis=0) for delta in changes])
     # 热图直接计算原始权重的窗口极差，不对逐轮差分求极差。
     window_size = 200
     window_starts = np.arange(0, rounds, window_size)
@@ -141,7 +141,7 @@ def plot_comparison(
         ax.set_ylim(3.65, -0.85)
         ax.set_xlim(0, max(float(metrics.max()) * 1.2, 1e-5))
         ax.set_xlabel(
-            r"$\frac{1}{T}\sum_{t=0}^{T}"
+            r"$\frac{1}{T}\sum_{t=1}^{T}"
             r"\left|W_{4i}^{(t)}-W_{4i}^{(t-1)}\right|$",
             fontsize=16, labelpad=10,
         )
@@ -154,10 +154,12 @@ def plot_comparison(
                   frameon=False, fontsize=14, markerscale=1.15,
                   handletextpad=0.6, columnspacing=1.3)
         output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / f"fed_weights_{comparison_label}_comparison_ENG.png"
+        output_path = output_dir / f"fed_weights_{comparison_label}_comparison_ENG.pdf"
         fig.savefig(output_path, dpi=600, facecolor="white")
-        print(f"已保存 PNG: {output_path}; 后期区间: {episodes[start]}-{episodes[-1]}")
-        print(f"后期平均调整幅度（行：{' / '.join(labels)}；列：W41 / W42 / W43 / W44）:\n{metrics}")
+        print(f"已保存 PDF: {output_path}")
+        print(f"后期区间: {episodes[start]}-{episodes[-1]}，{rounds - start} 条记录，{len(changes[0])} 个相邻差")
+        display_labels = [PLOT_METHOD_LABELS.get(label, label) for label in labels]
+        print(f"后期平均调整幅度（行：{' / '.join(display_labels)}；列：W41 / W42 / W43 / W44）:\n{metrics}")
         return fig
 
 
