@@ -56,13 +56,21 @@ class RecurrentDDPG:
             self.size -= len(self.episodes.popleft())
 
     def sample(self) -> tuple[torch.Tensor, ...]:
-        """先抽回合再抽连续窗口，仅用末步奖励和终止标记计算 TD 目标。"""
-        eligible = [ep for ep in self.episodes if len(ep) >= self.length]
+        """等概率抽取目标时刻，历史不足时重复本回合首帧，返回固定长度的批量序列。"""
+        episodes = list(self.episodes)
+        # 按实际步数抽样，避免尚未结束的短回合被过度采样。
+        offsets = np.cumsum([0] + [len(ep) for ep in episodes])
+        targets = np.random.randint(self.size, size=self.batch_size)
+        indices = np.searchsorted(offsets, targets, side="right") - 1
         windows = []
-        for index in np.random.randint(len(eligible), size=self.batch_size):
-            episode = eligible[index]
-            start = np.random.randint(len(episode) - self.length + 1)
-            windows.append(tuple(zip(*episode[start:start + self.length])))
+        for index, end in zip(indices, targets - offsets[indices]):
+            episode = episodes[index]
+            history = episode[max(0, end + 1 - self.length):end + 1]
+            padded = [episode[0]] * (self.length - len(history)) + history
+            obs, actions, rewards, next_obs, dones = zip(*padded)
+            # 下一窗口从当前窗口左移一帧得到，避免填充区提前出现第 2 帧。
+            next_window = obs[1:] + (next_obs[-1],)
+            windows.append((obs, actions, rewards, next_window, dones))
         return tuple(torch.as_tensor(np.asarray(field, dtype=np.float32), device=self.device)
                      for field in zip(*windows))
 
@@ -78,8 +86,7 @@ class RecurrentDDPG:
 
     def update(self) -> None:
         """Actor 读取完整观测序列，MLP Critic 只评估窗口末步的状态和动作。"""
-        if self.size < max(self.batch_size, self.length) or not any(
-                len(ep) >= self.length for ep in reversed(self.episodes)):
+        if self.size < self.batch_size:
             return
         obs, actions, rewards, next_obs, dones = self.sample()
         state = obs[:, -1]
