@@ -21,6 +21,7 @@ if not __package__ and str(ROOT) not in sys.path:
 from data.load_data import load_ITE_data
 from flcore.train.train_common import default_presets
 from single_run.ddpg import SingleDDPG
+from single_run.fusion_gru_ddpg import FusionGRUDDPG
 from single_run.gru_ddpg import GRUDDPG, RecurrentDDPG
 from single_run.lstm_ddpg import LSTMDDPG
 from single_run.single_env import SingleParkEnv
@@ -44,6 +45,12 @@ def select_day(series: dict[str, np.ndarray], date: str) -> dict[str, np.ndarray
     return result
 
 
+ALGORITHMS = {
+    "DDPG": SingleDDPG,
+    "GRU-DDPG": GRUDDPG,
+    "LSTM-DDPG": LSTMDDPG,
+    "Fusion-GRU-DDPG": FusionGRUDDPG,
+}
 WARMUP_STEPS = 500
 NOISE_START = 0.3
 NOISE_END = 0.02
@@ -86,7 +93,7 @@ def main() -> None:
         "--algo",
         nargs="+",
         action="extend",
-        choices=["GRU-DDPG", "LSTM-DDPG", "DDPG"],
+        choices=ALGORITHMS,
         help="可选多个算法并行训练，默认 GRU-DDPG",
     )
     parser.add_argument("--episodes", "--epochs", "-e", type=int, default=1000)
@@ -190,7 +197,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     presets = default_presets()
     params = presets.algo_kwargs.copy()
     obs_dim, action_dim = env.observation_space.shape[0], len(env.action_names)
-    algorithm = {"DDPG": SingleDDPG, "GRU-DDPG": GRUDDPG, "LSTM-DDPG": LSTMDDPG}[args.algo]
+    algorithm = ALGORITHMS[args.algo]
     length = 1 if args.algo == "DDPG" else 8
     model = algorithm(obs_dim, action_dim, device, sequence_length=length, **params)
     agent = f"agent_{args.park - 1}"
@@ -220,7 +227,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
                   f"无噪声评估奖励 {test_reward:.4f}", flush=True)
     config = dict(vars(args), **params, warmup_steps=WARMUP_STEPS, update_interval=2, updates=model.updates,
                   noise_start=NOISE_START, noise_end=NOISE_END, eval_interval=EVAL_INTERVAL,
-                  sequence_length=model.length, actor_type=args.algo.split("-")[0] if args.algo != "DDPG" else "MLP",
+                  sequence_length=model.length, actor_type=args.algo.removesuffix("-DDPG") if args.algo != "DDPG" else "MLP",
                   critic_type="MLP",
                   scales=scales, actions=env.action_names, obs_dim=env.observation_space.shape[0],
                   device=str(device), test_daily_reward=test_reward)
