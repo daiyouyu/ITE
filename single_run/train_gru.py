@@ -93,7 +93,7 @@ def main() -> None:
     parser.add_argument("--workers", "-w", type=int, default=2)
     parser.add_argument("--train-date", type=str, default="2019-01-01")
     parser.add_argument("--test-date", type=str, default="2019-01-01")
-    parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0, 1, 2, 3, 4],
+    parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0],
                         help="各算法共用的随机种子，默认 0 1 2 3 4")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result/single_contribution")
     args = parser.parse_args()
