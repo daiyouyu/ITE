@@ -243,20 +243,21 @@ class BatteryEnvSingle(gym.Env):
         R_wind = self._exog["R_wind"]
 
         # 1) 根据园区设备类型执行储能动作
-        a = float(controls.get("HES", controls.get("BES", 0.0)))
+        battery_action = float(controls.get("BES", 0.0))
+        hydrogen_action = float(controls.get("HES", 0.0))
         self.P_el = self.P_fc_e = self.P_fc_h = 0.0
-        if self.storage_type == "hydrogen":
-            self._hydrogen_block(a)
-        elif self.storage_type == "battery":
-            self._soc_block(a)
+        if self.storage_type == "battery":
+            self._soc_block(battery_action)
         else:
             self.P_es = 0.0
-        # 请求和实际功率均采用正放负充；只处罚 SOC 限制导致的未执行部分。
-        # 无设备的园区忽略储能动作，不产生无效动作处罚。
-        battery_requested_MW = a * self.Pmax if self.storage_type == "battery" and self.es_enabled else 0.0
+        # 两套储能独立控制。原氢储能园区沿用历史倍率，双储能园区按额定功率请求。
+        if "HES" in controls:
+            self._hydrogen_block(hydrogen_action)
+
+        battery_requested_MW = battery_action * self.Pmax if self.es_enabled and self.storage_type == "battery" else 0.0
         battery_invalid_MWh = abs(battery_requested_MW + self.P_es) * self.dt
         battery_invalid_action_cost = battery_invalid_MWh * self.battery_invalid_action_cost_per_MWh
-        hydrogen_requested_MW = a * (self.P_fc_max if a >= 0 else self.P_el_max) if self.storage_type == "hydrogen" else 0.0
+        hydrogen_requested_MW = hydrogen_action * (self.P_fc_max if hydrogen_action >= 0 else self.P_el_max)
         hydrogen_actual_MW = self.P_fc_e - self.P_el
         hydrogen_invalid_MWh = abs(hydrogen_requested_MW - hydrogen_actual_MW) * self.dt
         hydrogen_invalid_action_cost = hydrogen_invalid_MWh * self.hydrogen_invalid_action_cost_per_MWh
@@ -308,8 +309,8 @@ class BatteryEnvSingle(gym.Env):
             "P_el": self.P_el,
             "P_fc_e": self.P_fc_e,
             "P_fc_h": self.P_fc_h,
-            "h2_soc": self._hsoc if self.storage_type == "hydrogen" else 0.0,
-            "h2_signed_power_MW": self._h2_signed_power if self.storage_type == "hydrogen" else 0.0,
+            "h2_soc": self._hsoc if "HES" in controls else 0.0,
+            "h2_signed_power_MW": self._h2_signed_power if "HES" in controls else 0.0,
             "h2_cost": h2_cost,
             "terminal_storage_value": 0.0,
             "H_demand": H_L,
@@ -403,7 +404,9 @@ class BatteryEnvSingle(gym.Env):
         """
         if not np.isfinite(action):
             raise ValueError("氢储能动作必须为有限数值")
-        requested_power = action * (self.P_fc_max if action >= 0 else self.P_el_max) * 4
+        requested_power = action * (self.P_fc_max if action >= 0 else self.P_el_max)
+        if self.storage_type == "hydrogen":
+            requested_power *= 4  # 保持原园区 4 的历史实验口径。
         # 氢系统含气体、热管理和辅助设备；按系统级爬坡假设限制相邻小时出力变化。
         # 有符号功率跨过零点时也受相同约束，电池则不施加这一限制。
         ramp_width = self.h2_ramp * self.dt

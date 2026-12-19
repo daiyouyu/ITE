@@ -107,7 +107,8 @@ def rollout(env: SingleParkEnv, model: RecurrentDDPG, *, train: bool,
 def main() -> None:
     """按指定日期进行单日训练，保存权重、奖励及测试日调度。"""
     parser = argparse.ArgumentParser(description="单园区单日训练")
-    parser.add_argument("--park", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--park", choices=["1", "2", "3", "4", "single"], default="single",
+                        help="single 使用园区 1 数据和设备，额外配置园区 4 的氢储能")
     parser.add_argument(
         "--algo",
         nargs="+",
@@ -125,6 +126,9 @@ def main() -> None:
     parser.add_argument("--alphas", "--alpha", type=float, nargs="+",
                         help="固定残差模型的调制系数，可同时比较多个 [0,1] 内的数值，默认 0.5")
     args = parser.parse_args()
+    if args.park != "single":
+        args.park = int(args.park)
+    args.data_park = 1 if args.park == "single" else args.park
     if args.workers < 1:
         parser.error("--workers 必须为正整数")
     args.seeds = list(dict.fromkeys(args.seeds))
@@ -149,7 +153,7 @@ def main() -> None:
     if args.episodes * 24 < batch_size:
         parser.error(f"批量大小为 {batch_size}，单日训练至少需要 {(batch_size + 23) // 24} 回合")
     data_dir = ROOT / "data/IES_data"
-    series = load_ITE_data(data_dir / "G_demand.csv", data_dir / "H_demand.csv")[args.park - 1]
+    series = load_ITE_data(data_dir / "G_demand.csv", data_dir / "H_demand.csv")[args.data_park - 1]
     try:
         train = select_day(series, args.train_date)
         test = select_day(series, args.test_date)
@@ -237,7 +241,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     if args.fixed_alpha is not None:
         # 固定系数不属于优化参数，在线和目标策略必须显式使用同一数值。
         model.actor.alpha = model.target_actor.alpha = args.fixed_alpha
-    agent = f"agent_{args.park - 1}"
+    agent = "single" if args.park == "single" else f"agent_{args.park - 1}"
     save_json(output / "actions.json", {
         "actions": {agent: env.action_names},
         "observation_scales": {key.removesuffix("_scale"): value for key, value in scales.items()},
