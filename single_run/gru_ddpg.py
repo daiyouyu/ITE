@@ -27,15 +27,13 @@ class RecurrentDDPG:
     """各策略共用的回放、探索和更新逻辑，默认使用单步 MLP Critic。"""
 
     actor_cls: type[nn.Module]
-    critic_cls: type[nn.Module] = Critic
-    sequence_critic = False
 
     def __init__(self, obs_dim: int, action_dim: int, device: torch.device,
                  lr_actor: float, lr_critic: float, gamma: float, tau: float,
                  batch_size: int, buffer_size: int, sequence_length: int):
         self.device = device
         self.actor = self.actor_cls(obs_dim, action_dim).to(device)
-        self.critic = self.critic_cls(obs_dim, action_dim).to(device)
+        self.critic = Critic(obs_dim, action_dim).to(device)
         self.target_actor = deepcopy(self.actor)
         self.target_critic = deepcopy(self.critic)
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=lr_actor)
@@ -87,18 +85,15 @@ class RecurrentDDPG:
         return action.clip(-1., 1.)
 
     def update(self) -> None:
-        """按 Critic 类型评估完整序列或末步，仅窗口末步的奖励和终止标记参与 TD 目标。"""
+        """Actor 读取观测窗口，MLP Critic 仅使用末步的状态、动作和对应的 TD 目标。"""
         if self.size < self.batch_size:
             return
         obs, actions, rewards, next_obs, dones = self.sample()
-        state = obs if self.sequence_critic else obs[:, -1]
-        replay_action = actions if self.sequence_critic else actions[:, -1]
+        state = obs[:, -1]
+        replay_action = actions[:, -1]
         with torch.no_grad():
             next_action = self.target_actor(next_obs)
-            if self.sequence_critic:
-                # 下一状态窗口左移一帧，历史动作同步左移，仅末步由目标策略生成。
-                next_action = torch.cat((actions[:, 1:], next_action.unsqueeze(1)), dim=1)
-            future = self.target_critic(next_obs if self.sequence_critic else next_obs[:, -1], next_action)
+            future = self.target_critic(next_obs[:, -1], next_action)
             target = rewards[:, -1:] + self.gamma * (1 - dones[:, -1:]) * future
 
         loss = nn.functional.mse_loss(self.critic(state, replay_action), target)
@@ -107,9 +102,6 @@ class RecurrentDDPG:
         self.critic_opt.step()
 
         policy_action = self.actor(obs)
-        if self.sequence_critic:
-            # 历史动作固定为回放值，只通过当前决策向 Actor 传递梯度。
-            policy_action = torch.cat((actions[:, :-1], policy_action.unsqueeze(1)), dim=1)
         actor_loss = -self.critic(state, policy_action).mean()
         self.actor_opt.zero_grad()
         actor_loss.backward()
@@ -123,30 +115,3 @@ class RecurrentDDPG:
 
 class GRUDDPG(RecurrentDDPG):
     actor_cls = Actor
-
-
-class GRUCritic(nn.Module):
-    """沿用 async-ITE 的 GRUModel.Critic 层次与参数名，便于互载同维度权重。"""
-
-    def __init__(self, obs_dim: int, action_dim: int, hidden_dim: int = 256):
-        super().__init__()
-        self.gru = nn.GRU(obs_dim + action_dim, hidden_dim, batch_first=True)
-        self.layer_norm = nn.LayerNorm(hidden_dim)
-        self.net = nn.Sequential(
-            nn.Linear(hidden_dim, 256),
-            nn.Linear(256, 256),
-            nn.ReLU(),
-            nn.Linear(256, 1),
-        )
-
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        """将时间对齐的状态与动作逐帧拼接，返回窗口末步的 Q 值 [B,1]。"""
-        _, hidden = self.gru(torch.cat((obs, actions), dim=-1))
-        return self.net(self.layer_norm(hidden[-1]))
-
-
-class DualGRUDDPG(GRUDDPG):
-    """Actor 处理观测历史，Critic 处理同一窗口的观测与动作历史。"""
-
-    critic_cls = GRUCritic
-    sequence_critic = True

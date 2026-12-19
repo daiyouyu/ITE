@@ -23,9 +23,9 @@ from flcore.train.train_common import default_presets
 from single_run.ddpg import SingleDDPG
 from single_run.fusion_gru_ddpg import FusionGRUDDPG
 from single_run.gated_fusion_gru_ddpg import GatedFusionGRUDDPG
-from single_run.gru_ddpg import DualGRUDDPG, GRUDDPG, RecurrentDDPG
+from single_run.gru_ddpg import GRUDDPG, RecurrentDDPG
 from single_run.lstm_ddpg import LSTMDDPG
-from single_run.residual_gated_fusion_gru_ddpg import ResidualGatedFusionGRUDDPG
+from single_run.residual_gated_fusion_gru_ddpg import AdaptiveResidualGRUDDPG, ResidualGatedFusionGRUDDPG
 from single_run.single_env import SingleParkEnv
 
 
@@ -47,14 +47,15 @@ def select_day(series: dict[str, np.ndarray], date: str) -> dict[str, np.ndarray
     return result
 
 
+FIXED_RESIDUAL = "Residual-Gated-Fusion-GRU-DDPG"
 ALGORITHMS = {
     "DDPG": SingleDDPG,
     "GRU-DDPG": GRUDDPG,
-    "Dual-GRU-DDPG": DualGRUDDPG,
     "LSTM-DDPG": LSTMDDPG,
     "Fusion-GRU-DDPG": FusionGRUDDPG,
     "Gated-Fusion-GRU-DDPG": GatedFusionGRUDDPG,
-    "Residual-Gated-Fusion-GRU-DDPG": ResidualGatedFusionGRUDDPG,
+    FIXED_RESIDUAL: ResidualGatedFusionGRUDDPG,
+    "Adaptive-Residual-GRU-DDPG": AdaptiveResidualGRUDDPG,
 }
 WARMUP_STEPS = 500
 NOISE_START = 0.3
@@ -121,6 +122,8 @@ def main() -> None:
     parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0],
                         help="各算法共用的随机种子，默认 0 1 2 3 4")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result/single_contribution")
+    parser.add_argument("--alphas", "--alpha", type=float, nargs="+",
+                        help="固定残差模型的调制系数，可同时比较多个 [0,1] 内的数值，默认 0.5")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers 必须为正整数")
@@ -129,6 +132,19 @@ def main() -> None:
         parser.error("随机种子须在 0 至 2^32-1 之间")
     args.output_root = args.output_root.resolve()
     algorithms = list(dict.fromkeys(args.algo or ["GRU-DDPG"]))
+    if args.alphas and FIXED_RESIDUAL not in algorithms:
+        parser.error("--alphas 仅适用于 Residual-Gated-Fusion-GRU-DDPG")
+    if args.alphas and any(not 0 <= value <= 1 for value in args.alphas):
+        parser.error("残差调制系数必须在 [0,1] 内")
+    # 仅展开固定系数对照组，其他算法每个种子只训练一次。
+    variants = []
+    for name in algorithms:
+        if name == FIXED_RESIDUAL:
+            for value in dict.fromkeys(args.alphas or [0.5]):
+                label = f"{name}-alpha{value}" if args.alphas else name
+                variants.append((label, name, value))
+        else:
+            variants.append((name, name, None))
     batch_size = default_presets().algo_kwargs["batch_size"]
     if args.episodes * 24 < batch_size:
         parser.error(f"批量大小为 {batch_size}，单日训练至少需要 {(batch_size + 23) // 24} 回合")
@@ -149,15 +165,15 @@ def main() -> None:
     args.evaluation_start_hour = int(series["datetime"].searchsorted(test["datetime"][0]))
     args.algo = algorithms
     save_json(output / "config.json", vars(args))
-    workers = min(args.workers, len(algorithms) * len(args.seeds))
+    workers = min(args.workers, len(variants) * len(args.seeds))
     threads = min(4, max(1, (os.cpu_count() or 1) // workers))
     jobs = {}
     for seed in args.seeds:
-        for name in algorithms:
-            directory = output / f"seed_{seed}" / name
+        for label, name, alpha in variants:
+            directory = output / f"seed_{seed}" / label
             directory.mkdir(parents=True)
-            job = argparse.Namespace(**{**vars(args), "algo": name, "seed": seed})
-            jobs[f"seed_{seed}/{name}"] = (job, train, test, threads, directory)
+            job = argparse.Namespace(**{**vars(args), "algo": name, "seed": seed, "fixed_alpha": alpha})
+            jobs[f"seed_{seed}/{label}"] = (job, train, test, threads, directory)
 
     rows = {}
     if workers == 1:
@@ -204,7 +220,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[{args.algo} seed={args.seed}] PID={os.getpid()} 设备 {device} 结果目录 {output}", flush=True)
+    print(f"[{output.name} seed={args.seed}] PID={os.getpid()} 设备 {device} 结果目录 {output}", flush=True)
     if device.type == "cpu":
         torch.set_num_threads(min(threads, torch.get_num_threads()))
     scales = {k + "_scale": max(1., float(np.percentile(train[k], 99)))
@@ -218,6 +234,9 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     algorithm = ALGORITHMS[args.algo]
     length = 1 if args.algo == "DDPG" else 8
     model = algorithm(obs_dim, action_dim, device, sequence_length=length, **params)
+    if args.fixed_alpha is not None:
+        # 固定系数不属于优化参数，在线和目标策略必须显式使用同一数值。
+        model.actor.alpha = model.target_actor.alpha = args.fixed_alpha
     agent = f"agent_{args.park - 1}"
     save_json(output / "actions.json", {
         "actions": {agent: env.action_names},
@@ -240,17 +259,22 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
             eval_rewards.append(test_reward)
             count = min(ep, 100)
             average = float(rewards[0, ep - count:ep].mean())
-            print(f"[{args.algo} seed={args.seed}] 回合 {ep}/{args.episodes}，累计步数 {ep * env.episode_len}，"
+            print(f"[{output.name} seed={args.seed}] 回合 {ep}/{args.episodes}，累计步数 {ep * env.episode_len}，"
                   f"日奖励 {reward:.4f}，近 {count} 回合平均奖励 {average:.4f}，"
                   f"无噪声评估奖励 {test_reward:.4f}", flush=True)
     config = dict(vars(args), **params, warmup_steps=WARMUP_STEPS, update_interval=2, updates=model.updates,
                   noise_start=NOISE_START, noise_end=NOISE_END, eval_interval=EVAL_INTERVAL,
                   sequence_length=model.length,
-                  actor_type={"DDPG": "MLP", "Dual-GRU-DDPG": "GRU"}.get(args.algo, args.algo.removesuffix("-DDPG")),
-                  critic_type="GRU" if model.sequence_critic else "MLP",
+                  actor_type="MLP" if args.algo == "DDPG" else args.algo.removesuffix("-DDPG"),
+                  critic_type="MLP",
                   scales=scales, actions=env.action_names, obs_dim=env.observation_space.shape[0],
                   device=str(device), test_daily_reward=test_reward)
-    if isinstance(model, ResidualGatedFusionGRUDDPG):
+    if isinstance(model, AdaptiveResidualGRUDDPG):
+        alpha = model.actor.alpha.detach().cpu().numpy()
+        config["residual_alpha"] = alpha.tolist()
+        config["alpha_mean"] = float(alpha.mean())
+        config["alpha_std"] = float(alpha.std())
+    elif isinstance(model, ResidualGatedFusionGRUDDPG):
         config["residual_alpha"] = model.actor.alpha
     save_json(output / "config.json", config)
     models = output / "models"
@@ -276,9 +300,10 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
         "system_carbon_cost_cny": carbon,
         "test_daily_reward": test_reward,
     })
-    print(f"[{args.algo} seed={args.seed}] {args.test_date} 评估日系统成本 {cost:.2f} CNY，"
+    print(f"[{output.name} seed={args.seed}] {args.test_date} 评估日系统成本 {cost:.2f} CNY，"
           f"碳成本 {carbon:.2f} CNY，测试奖励 {test_reward:.4f}", flush=True)
-    return dict(group=args.algo, seed=args.seed, system_cost_cny=cost, carbon_cost_cny=carbon,
+    return dict(group=output.name, seed=args.seed, fixed_alpha=args.fixed_alpha,
+                alpha_mean=config.get("alpha_mean"), alpha_std=config.get("alpha_std"), system_cost_cny=cost, carbon_cost_cny=carbon,
                 last100_reward=float(rewards[0, -100:].mean()), test_daily_reward=test_reward,
                 **{agent: cost})
 

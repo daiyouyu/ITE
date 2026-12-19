@@ -9,7 +9,7 @@ from single_run.gru_ddpg import RecurrentDDPG
 class ResidualGatedFusionGRUActor(FusionGRUActor):
     """门控只调制 128 维历史特征，64 维当前状态直接参与拼接。"""
 
-    alpha = 0.5
+    alpha: float | torch.Tensor = 0.5
 
     def __init__(self, obs_dim: int, action_dim: int):
         super().__init__(obs_dim, action_dim)
@@ -31,3 +31,20 @@ class ResidualGatedFusionGRUActor(FusionGRUActor):
 
 class ResidualGatedFusionGRUDDPG(RecurrentDDPG):
     actor_cls = ResidualGatedFusionGRUActor
+
+
+class AdaptiveResidualGRUActor(ResidualGatedFusionGRUActor):
+    """每个历史特征独立学习调制强度，保留统一动作输出层。"""
+
+    def __init__(self, obs_dim: int, action_dim: int):
+        super().__init__(obs_dim, action_dim)
+        # 与固定 0.5 的模型从相同策略起步，门值偏离 0.5 后 beta 才有非零梯度。
+        self.beta = nn.Parameter(torch.zeros(self.gate.out_features))
+
+    @property
+    def alpha(self) -> torch.Tensor:
+        return self.beta.sigmoid()
+
+
+class AdaptiveResidualGRUDDPG(ResidualGatedFusionGRUDDPG):
+    actor_cls = AdaptiveResidualGRUActor
