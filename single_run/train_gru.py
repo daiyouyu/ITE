@@ -22,6 +22,7 @@ from data.load_data import load_ITE_data
 from flcore.train.train_common import default_presets
 from single_run.ddpg import SingleDDPG
 from single_run.fusion_gru_ddpg import FusionGRUDDPG
+from single_run.gated_fusion_gru_ddpg import GatedFusionGRUDDPG
 from single_run.gru_ddpg import GRUDDPG, RecurrentDDPG
 from single_run.lstm_ddpg import LSTMDDPG
 from single_run.single_env import SingleParkEnv
@@ -50,6 +51,7 @@ ALGORITHMS = {
     "GRU-DDPG": GRUDDPG,
     "LSTM-DDPG": LSTMDDPG,
     "Fusion-GRU-DDPG": FusionGRUDDPG,
+    "Gated-Fusion-GRU-DDPG": GatedFusionGRUDDPG,
 }
 WARMUP_STEPS = 500
 NOISE_START = 0.3
@@ -77,6 +79,13 @@ def rollout(env: SingleParkEnv, model: RecurrentDDPG, *, train: bool,
                 model.update()
         else:
             controls = dict(zip(env.action_names, action))
+            if isinstance(model, GatedFusionGRUDDPG):
+                # 仅记录评估动作对应的门值，不将诊断数据写入训练观测或回放。
+                gate = model.actor.last_gate
+                if gate is None:
+                    raise RuntimeError("评估时未获取到门控权重")
+                controls["history_gate_mean"] = gate.mean().item()
+                controls["current_gate_mean"] = 1.0 - controls["history_gate_mean"]
             records.append(dict(datetime=str(env.series["datetime"][t]), hour=t, reward=reward, **controls, **info))
         total += reward
         obs = next_obs
