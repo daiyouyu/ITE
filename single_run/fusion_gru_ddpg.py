@@ -26,8 +26,11 @@ class FusionGRUActor(nn.Module):
         history = self.layer_norm(hidden[-1])
         # 两路共用窗口末帧，左侧填充和目标网络的下一窗口均无需额外对齐。
         current = self.current_encoder(obs[:, -1])
-        features = torch.cat((history, current), dim=-1)
+        features = self.fuse(history, current)
         return self.foot(self.base(features))
+
+    def fuse(self, history: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
+        return torch.cat((history, current), dim=-1)
 
 
 class FusionGRUDDPG(RecurrentDDPG):

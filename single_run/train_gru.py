@@ -25,6 +25,7 @@ from single_run.fusion_gru_ddpg import FusionGRUDDPG
 from single_run.gated_fusion_gru_ddpg import GatedFusionGRUDDPG
 from single_run.gru_ddpg import GRUDDPG, RecurrentDDPG
 from single_run.lstm_ddpg import LSTMDDPG
+from single_run.residual_gated_fusion_gru_ddpg import ResidualGatedFusionGRUDDPG
 from single_run.single_env import SingleParkEnv
 
 
@@ -52,6 +53,7 @@ ALGORITHMS = {
     "LSTM-DDPG": LSTMDDPG,
     "Fusion-GRU-DDPG": FusionGRUDDPG,
     "Gated-Fusion-GRU-DDPG": GatedFusionGRUDDPG,
+    "Residual-Gated-Fusion-GRU-DDPG": ResidualGatedFusionGRUDDPG,
 }
 WARMUP_STEPS = 500
 NOISE_START = 0.3
@@ -79,13 +81,19 @@ def rollout(env: SingleParkEnv, model: RecurrentDDPG, *, train: bool,
                 model.update()
         else:
             controls = dict(zip(env.action_names, action))
-            if isinstance(model, GatedFusionGRUDDPG):
+            if isinstance(model, (GatedFusionGRUDDPG, ResidualGatedFusionGRUDDPG)):
                 # 仅记录评估动作对应的门值，不将诊断数据写入训练观测或回放。
                 gate = model.actor.last_gate
                 if gate is None:
                     raise RuntimeError("评估时未获取到门控权重")
                 controls["history_gate_mean"] = gate.mean().item()
-                controls["current_gate_mean"] = 1.0 - controls["history_gate_mean"]
+                if isinstance(model, ResidualGatedFusionGRUDDPG):
+                    # 当前分支没有互补门，记录历史分支实际倍率及通道间的差异。
+                    scale = 1.0 + model.actor.alpha * (2.0 * gate - 1.0)
+                    controls["history_scale_mean"] = scale.mean().item()
+                    controls["history_scale_std"] = scale.std(unbiased=False).item()
+                else:
+                    controls["current_gate_mean"] = 1.0 - controls["history_gate_mean"]
             records.append(dict(datetime=str(env.series["datetime"][t]), hour=t, reward=reward, **controls, **info))
         total += reward
         obs = next_obs
@@ -240,6 +248,8 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
                   critic_type="MLP",
                   scales=scales, actions=env.action_names, obs_dim=env.observation_space.shape[0],
                   device=str(device), test_daily_reward=test_reward)
+    if isinstance(model, ResidualGatedFusionGRUDDPG):
+        config["residual_alpha"] = model.actor.alpha
     save_json(output / "config.json", config)
     models = output / "models"
     models.mkdir()
