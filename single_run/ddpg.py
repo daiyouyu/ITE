@@ -1,24 +1,20 @@
-"""将已有 DDPGAgent 的单分支模式接入单园区训练循环。"""
-from collections import deque
+"""与 IDDPG 一致的单园区 MLP 策略和本地 Critic。"""
+import torch
 
-import numpy as np
+from flcore.Model import Actor
+from single_run.gru_ddpg import RecurrentDDPG
 
-from flcore.algorithm.DDPG import DDPGAgent
+
+class MLPActor(Actor):
+    def __init__(self, obs_dim: int, action_dim: int):
+        super().__init__(obs_dim, action_dim, max_action=1.0)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        """共用序列回放接口时只取当前帧，也支持直接输入单步观测。"""
+        return super().forward(obs[:, -1] if obs.ndim == 3 else obs)
 
 
-class SingleDDPG(DDPGAgent):
-    length = 1
-    updates = 0
+class SingleDDPG(RecurrentDDPG):
+    """使用长度为 1 的窗口，共享三种策略的单步 TD 更新。"""
 
-    def act(self, history: deque, noise: float = 0.) -> np.ndarray:
-        return self.select_action(history[-1], explore=noise > 0, noise_scale=noise)
-
-    def remember(self, obs: np.ndarray, action: np.ndarray, reward: float,
-                 next_obs: np.ndarray, done: bool) -> None:
-        self.add_to_replay_buffer(obs, action, reward, next_obs, done)
-
-    def update(self) -> None:
-        """样本达到批量大小后才计入实际更新次数。"""
-        if self.replay_buffer.size() >= self.batch_size:
-            self.train()
-            self.updates += 1
+    actor_cls = MLPActor

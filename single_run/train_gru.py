@@ -44,19 +44,25 @@ def select_day(series: dict[str, np.ndarray], date: str) -> dict[str, np.ndarray
     return result
 
 
-def rollout(env: SingleParkEnv, model: RecurrentDDPG | SingleDDPG, warmup: int, train: bool) -> tuple[float, list[dict]]:
-    """训练时按小时探索并每两步更新，测试时返回无噪声逐时记录和日均奖励。"""
+WARMUP_STEPS = 500
+NOISE_START = 0.3
+NOISE_END = 0.02
+EVAL_INTERVAL = 100
+
+
+def rollout(env: SingleParkEnv, model: RecurrentDDPG, *, train: bool,
+            steps_before: int = 0, noise: float = 0.) -> tuple[float, list[dict]]:
+    """steps_before 只统计已完成训练步，评估不采样随机动作、不写回放、不更新。"""
     obs, _ = env.reset()
     history = deque(maxlen=model.length)
     total = 0.
     records = []
     for t in range(env.episode_len):
         history.append(obs)
-        if train and t < warmup:
+        if train and steps_before + t < WARMUP_STEPS:
             action = env.action_space.sample()
         else:
-            noise = max(.05, .3 * (1 - t / env.episode_len)) if train else 0.
-            action = model.act(history, noise)
+            action = model.act(history, noise if train else 0.)
         next_obs, reward, done, truncated, info = env.step(action)
         if train:
             model.remember(obs, action, reward, next_obs, done or truncated)
@@ -87,11 +93,15 @@ def main() -> None:
     parser.add_argument("--workers", "-w", type=int, default=2)
     parser.add_argument("--train-date", type=str, default="2019-01-01")
     parser.add_argument("--test-date", type=str, default="2019-01-01")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0, 1, 2, 3, 4],
+                        help="各算法共用的随机种子，默认 0 1 2 3 4")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result/single_contribution")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers 必须为正整数")
+    args.seeds = list(dict.fromkeys(args.seeds))
+    if any(not 0 <= seed < 2**32 for seed in args.seeds):
+        parser.error("随机种子须在 0 至 2^32-1 之间")
     args.output_root = args.output_root.resolve()
     algorithms = list(dict.fromkeys(args.algo or ["GRU-DDPG"]))
     batch_size = default_presets().algo_kwargs["batch_size"]
@@ -114,20 +124,21 @@ def main() -> None:
     args.evaluation_start_hour = int(series["datetime"].searchsorted(test["datetime"][0]))
     args.algo = algorithms
     save_json(output / "config.json", vars(args))
-    workers = min(args.workers, len(algorithms))
+    workers = min(args.workers, len(algorithms) * len(args.seeds))
     threads = min(4, max(1, (os.cpu_count() or 1) // workers))
     jobs = {}
-    for name in algorithms:
-        directory = output / name
-        directory.mkdir()
-        job = argparse.Namespace(**{**vars(args), "algo": name})
-        jobs[name] = (job, train, test, threads, directory)
+    for seed in args.seeds:
+        for name in algorithms:
+            directory = output / f"seed_{seed}" / name
+            directory.mkdir(parents=True)
+            job = argparse.Namespace(**{**vars(args), "algo": name, "seed": seed})
+            jobs[f"seed_{seed}/{name}"] = (job, train, test, threads, directory)
 
     rows = {}
     if workers == 1:
         for name, job in jobs.items():
             rows[name] = train_one(*job)
-            save_summary(output, algorithms, rows)
+            save_summary(output, list(jobs), rows)
         return
 
     failures = {}
@@ -142,7 +153,7 @@ def main() -> None:
                 failures[name] = exc
                 print(f"[{name}] 训练或评估失败 {exc}", file=sys.stderr, flush=True)
                 continue
-            save_summary(output, algorithms, rows)
+            save_summary(output, list(jobs), rows)
     if failures:
         raise RuntimeError(f"以下算法运行失败 {', '.join(failures)}") from next(iter(failures.values()))
 
@@ -168,7 +179,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[{args.algo}] PID={os.getpid()} 设备 {device} 结果目录 {output}", flush=True)
+    print(f"[{args.algo} seed={args.seed}] PID={os.getpid()} 设备 {device} 结果目录 {output}", flush=True)
     if device.type == "cpu":
         torch.set_num_threads(min(threads, torch.get_num_threads()))
     scales = {k + "_scale": max(1., float(np.percentile(train[k], 99)))
@@ -179,13 +190,9 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     presets = default_presets()
     params = presets.algo_kwargs.copy()
     obs_dim, action_dim = env.observation_space.shape[0], len(env.action_names)
-    if args.algo == "DDPG":
-        model = SingleDDPG(obs_dim, action_dim, device=str(device), **params)
-    else:
-        algorithm = {"GRU-DDPG": GRUDDPG, "LSTM-DDPG": LSTMDDPG}[args.algo]
-        model = algorithm(obs_dim, action_dim, device, sequence_length=8, **params)
-    # 单日训练保留后半天由策略控制，避免整个回合只采集随机动作。
-    warmup = min(presets.noise_warmup_steps, env.episode_len // 2)
+    algorithm = {"DDPG": SingleDDPG, "GRU-DDPG": GRUDDPG, "LSTM-DDPG": LSTMDDPG}[args.algo]
+    length = 1 if args.algo == "DDPG" else 8
+    model = algorithm(obs_dim, action_dim, device, sequence_length=length, **params)
     agent = f"agent_{args.park - 1}"
     save_json(output / "actions.json", {
         "actions": {agent: env.action_names},
@@ -193,18 +200,26 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     })
     # 与 chinese_run 一致，第一维为园区，第二维为训练回合。
     rewards = np.empty((1, args.episodes), dtype=np.float32)
+    eval_episodes = []
+    eval_rewards = []
+    # 预热只影响动作来源，跨回合累计，首个策略回合从 0.3 开始线性衰减。
+    first_policy_ep = WARMUP_STEPS // env.episode_len + 1
     for ep in range(1, args.episodes + 1):
-        reward, _ = rollout(env, model, warmup, True)
+        progress = max(0, ep - first_policy_ep) / max(1, args.episodes - first_policy_ep)
+        noise = NOISE_START + (NOISE_END - NOISE_START) * progress
+        reward, _ = rollout(env, model, train=True, steps_before=(ep - 1) * env.episode_len, noise=noise)
         rewards[0, ep - 1] = reward
-        if ep % 100 == 0 or ep == args.episodes:
+        if ep % EVAL_INTERVAL == 0 or ep == args.episodes:
+            test_reward, records = rollout(test_env, model, train=False)
+            eval_episodes.append(ep)
+            eval_rewards.append(test_reward)
             count = min(ep, 100)
             average = float(rewards[0, ep - count:ep].mean())
-            print(f"[{args.algo}] 回合 {ep}/{args.episodes}，累计步数 {ep * env.episode_len}，"
-                  f"日奖励 {reward:.4f}，近 {count} 回合平均奖励 {average:.4f}", flush=True)
-    if not model.updates:
-        raise RuntimeError("样本不足以更新模型，请增加回合数")
-    test_reward, records = rollout(test_env, model, 0, False)
-    config = dict(vars(args), **params, warmup=warmup, update_interval=2, updates=model.updates,
+            print(f"[{args.algo} seed={args.seed}] 回合 {ep}/{args.episodes}，累计步数 {ep * env.episode_len}，"
+                  f"日奖励 {reward:.4f}，近 {count} 回合平均奖励 {average:.4f}，"
+                  f"无噪声评估奖励 {test_reward:.4f}", flush=True)
+    config = dict(vars(args), **params, warmup_steps=WARMUP_STEPS, update_interval=2, updates=model.updates,
+                  noise_start=NOISE_START, noise_end=NOISE_END, eval_interval=EVAL_INTERVAL,
                   sequence_length=model.length, actor_type=args.algo.split("-")[0] if args.algo != "DDPG" else "MLP",
                   critic_type="MLP",
                   scales=scales, actions=env.action_names, obs_dim=env.observation_space.shape[0],
@@ -212,12 +227,10 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
     save_json(output / "config.json", config)
     models = output / "models"
     models.mkdir()
-    if isinstance(model, SingleDDPG):
-        model.save(str(models))
-    else:
-        torch.save(model.actor.state_dict(), models / "actor.pth")
-        torch.save(model.critic.state_dict(), models / "critic.pth")
-    np.savez(output / "rewards.npz", rewards=rewards, test_rewards=[test_reward])
+    torch.save(model.actor.state_dict(), models / "actor.pth")
+    torch.save(model.critic.state_dict(), models / "critic.pth")
+    np.savez(output / "rewards.npz", rewards=rewards, train_rewards=rewards,
+             eval_episodes=eval_episodes, eval_rewards=np.asarray([eval_rewards]), test_rewards=[test_reward])
     with (output / "test_dispatch.csv").open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=records[0].keys())
         writer.writeheader()
@@ -235,7 +248,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
         "system_carbon_cost_cny": carbon,
         "test_daily_reward": test_reward,
     })
-    print(f"[{args.algo}] {args.test_date} 评估日系统成本 {cost:.2f} CNY，"
+    print(f"[{args.algo} seed={args.seed}] {args.test_date} 评估日系统成本 {cost:.2f} CNY，"
           f"碳成本 {carbon:.2f} CNY，测试奖励 {test_reward:.4f}", flush=True)
     return dict(group=args.algo, seed=args.seed, system_cost_cny=cost, carbon_cost_cny=carbon,
                 last100_reward=float(rewards[0, -100:].mean()), test_daily_reward=test_reward,
