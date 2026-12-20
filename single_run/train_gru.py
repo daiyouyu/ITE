@@ -29,17 +29,22 @@ from single_run.residual_gated_fusion_gru_ddpg import AdaptiveResidualGRUDDPG, R
 from single_run.single_env import SingleParkEnv
 
 
-def select_day(series: dict[str, np.ndarray], date: str) -> dict[str, np.ndarray]:
-    """按自然日提取 00 至 23 时的观测，拒绝缺时、重复或无效数据。"""
+def select_day(series: dict[str, np.ndarray], date: str, days: int = 1) -> dict[str, np.ndarray]:
+    """从 date 零时起提取 days 个连续自然日，拒绝缺时、重复或无效数据。"""
+    if days < 1:
+        raise ValueError("天数必须为正整数")
     try:
         day = datetime.strptime(date, "%Y-%m-%d")
     except ValueError as exc:
         raise ValueError(f"日期 {date} 无效，请使用 YYYY-MM-DD") from exc
     times = series["datetime"]
-    mask = times.astype("datetime64[D]") == np.datetime64(day, "D")
-    expected = np.datetime64(day, "h") + np.arange(24)
-    if not np.array_equal(times[mask], expected):
-        raise ValueError(f"{date} 缺少完整的 24 小时数据，可用范围 {times[0]} 至 {times[-1]}")
+    start = np.datetime64(day, "h")
+    hours = days * 24
+    if hours > len(times):
+        raise ValueError(f"所需 {hours} 小时超过数据长度")
+    mask = (times >= start) & (times < start + hours)
+    if not np.array_equal(times[mask], start + np.arange(hours)):
+        raise ValueError(f"从 {date} 起缺少完整的 {days} 天数据，可用范围 {times[0]} 至 {times[-1]}")
     result = {key: values[mask] for key, values in series.items()}
     for key, values in result.items():
         if not np.isfinite(values).all():
@@ -105,8 +110,8 @@ def rollout(env: SingleParkEnv, model: RecurrentDDPG, *, train: bool,
 
 
 def main() -> None:
-    """按指定日期进行单日训练，保存权重、奖励及测试日调度。"""
-    parser = argparse.ArgumentParser(description="单园区单日训练")
+    """按指定起始日期连续多日训练，保存权重、奖励及测试日调度。"""
+    parser = argparse.ArgumentParser(description="单园区连续多日训练")
     parser.add_argument("--park", choices=["1", "2", "3", "4", "single"], default="single",
                         help="single 使用园区 1 数据和设备，额外配置园区 4 的氢储能")
     parser.add_argument(
@@ -119,6 +124,7 @@ def main() -> None:
     parser.add_argument("--episodes", "--epochs", "-e", type=int, default=1000)
     parser.add_argument("--workers", "-w", type=int, default=2)
     parser.add_argument("--train-date", type=str, default="2019-01-01")
+    parser.add_argument("--train-days", type=int, default=7, help="每回合连续训练天数，默认 7 天")
     parser.add_argument("--test-date", type=str, default="2019-01-01")
     parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0],
                         help="各算法共用的随机种子，默认 0 1 2 3 4")
@@ -150,18 +156,24 @@ def main() -> None:
         else:
             variants.append((name, name, None))
     batch_size = default_presets().algo_kwargs["batch_size"]
-    if args.episodes * 24 < batch_size:
-        parser.error(f"批量大小为 {batch_size}，单日训练至少需要 {(batch_size + 23) // 24} 回合")
+    if args.train_days < 1:
+        parser.error("--train-days 必须为正整数")
+    args.train_hours = args.train_days * 24
+    if args.episodes * args.train_hours < batch_size:
+        minimum = (batch_size + args.train_hours - 1) // args.train_hours
+        parser.error(f"批量大小为 {batch_size}，至少需要 {minimum} 回合")
     data_dir = ROOT / "data/IES_data"
     series = load_ITE_data(data_dir / "G_demand.csv", data_dir / "H_demand.csv")[args.data_park - 1]
     try:
-        train = select_day(series, args.train_date)
+        train = select_day(series, args.train_date, args.train_days)
         test = select_day(series, args.test_date)
     except ValueError as exc:
         parser.error(str(exc))
-    print(f"{', '.join(algorithms)} | 训练日 {args.train_date} | 测试日 {args.test_date}", flush=True)
-    if np.array_equal(train["datetime"], test["datetime"]):
-        print("训练与测试使用同一天，测试奖励为样本内评估。")
+    args.train_end_date = str(train["datetime"][-1])[:10]
+    print(f"{', '.join(algorithms)} | 训练 {args.train_date} 至 {args.train_end_date} "
+          f"({args.train_hours} 小时/回合) | 测试日 {args.test_date}", flush=True)
+    if test["datetime"][0] in train["datetime"]:
+        print("测试日位于训练期内，测试奖励为样本内评估。", flush=True)
 
     # 同一批实验共用时间戳，只有父进程负责提交汇总文件。
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -264,7 +276,7 @@ def train_one(args: argparse.Namespace, train: dict[str, np.ndarray],
             count = min(ep, 100)
             average = float(rewards[0, ep - count:ep].mean())
             print(f"[{output.name} seed={args.seed}] 回合 {ep}/{args.episodes}，累计步数 {ep * env.episode_len}，"
-                  f"日奖励 {reward:.4f}，近 {count} 回合平均奖励 {average:.4f}，"
+                  f"日均奖励 {reward:.4f}，近 {count} 回合平均奖励 {average:.4f}，"
                   f"无噪声评估奖励 {test_reward:.4f}", flush=True)
     config = dict(vars(args), **params, warmup_steps=WARMUP_STEPS, update_interval=2, updates=model.updates,
                   noise_start=NOISE_START, noise_end=NOISE_END, eval_interval=EVAL_INTERVAL,
