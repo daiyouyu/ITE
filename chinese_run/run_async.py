@@ -1,4 +1,4 @@
-"""沿用异构 IDDPG 训练环境，仅将联邦通信改为各园区错峰访问模型中心。"""
+"""在相同异构园区环境中训练 IDDPG 基线和错峰通信的异步联邦策略。"""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -35,7 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=2, help="最多同时训练的实验组数，设为 1 串行运行")
     parser.add_argument("--groups", nargs="+",
-                        choices=["Async-FedAvg", "Async-Age", "Async-Rate", "Async-Comp",
+                        choices=["IDDPG", "Async-FedAvg", "Async-Age", "Async-Rate", "Async-Comp",
                                  "Async-AdaptiveComp", "Async-RelativeRate", "A", "B"],
                         help="默认运行自适应补偿和相对速率两组")
     parser.add_argument("--alpha", type=float, default=10.0, help="相对漂移衰减系数")
@@ -94,8 +94,8 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> dict:
-    """按原训练节奏推进全部园区，跨回合保留中心快照和时钟，结果写入新目录。"""
+def train(args: argparse.Namespace, output: Path, policy: Policy | None = Policy()) -> dict:
+    """返回训练统计。policy 为 None 时各园区独立训练 Actor 和 Critic，不建立模型中心。"""
     presets = default_presets(compact_actions=True)
     series, _, _, train_idx, _ = load_series_split(
         train_days=args.train_days, test_days=0, train_start_date=args.train_date,
@@ -107,11 +107,12 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
             raise ValueError(f"访问步数量与园区数不一致 {agents}")
         for i, agent in enumerate(agents):
             env.action_spaces[agent].seed(args.seed + i)
-        model = IDDPG(obs_dims, act_dims, limits, **presets.algo_kwargs,
-                      action_names=[env.envs[a].action_names for a in agents])
+        # 联邦组按动作清单初始化相同主干，独立组不复制其他园区的初始参数。
+        action_names = [env.envs[a].action_names for a in agents] if policy is not None else None
+        model = IDDPG(obs_dims, act_dims, limits, **presets.algo_kwargs, action_names=action_names)
         save_action_config(output, env)
         schedule = {offset: i for i, offset in enumerate(args.offsets)}
-        center = ModelCenter(policy, args.smoothing)
+        center = ModelCenter(policy, args.smoothing) if policy is not None else None
         rng = random.Random(args.seed)
         counts = dict(empty=0, filtered=0, rejected=0, accepted=0)
         external = 0.0
@@ -140,7 +141,7 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                         ready = model.replay.size() >= model.batch_size
                     # 等第一次有效更新后才开始通信，保持各组的首次访问时刻一致。
                     receiver = schedule.get((step - 1) % args.period + 1)
-                    if ready and receiver is not None:
+                    if center is not None and ready and receiver is not None:
                         event = visit(model, center, receiver, step, rng,
                                       args.half_life, args.self_score, args.alpha, args.gamma)
                         counts[event["decision"]] += 1
@@ -152,9 +153,9 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
                 rewards[:, episode] = rewards[:, episode] / (t + 1) * 24
                 if (episode + 1) % 100 == 0 or episode + 1 == args.epochs:
                     print(f"[{output.name}] 回合 {episode + 1}/{args.epochs}，累计步数 {step}", flush=True)
-        if len(center.latest) < 2:
+        if center is not None and len(center.latest) < 2:
             print(f"[{output.name}] 本次训练不足以评估其他园区，请增加回合数")
-        model.save_to_directory(str(output / "models"), fed=True)
+        model.save_to_directory(str(output / "models"), fed=policy is not None)
         np.savez(output / "rewards.npz", rewards=rewards)
         visits = sum(counts.values())
         return dict(visits=visits, **counts, acceptance_rate=counts["accepted"] / max(1, visits),
@@ -164,21 +165,21 @@ def train(args: argparse.Namespace, output: Path, policy: Policy = Policy()) -> 
         env.close()
 
 
-def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy) -> dict:
+def run_group(args: argparse.Namespace, output: Path, group: str, policy: Policy | None) -> dict:
     """每组重置随机源、缓存和网络，保存独立结果并返回汇总行。"""
     torch.set_num_threads(1)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     print(f"[{group}] PID={os.getpid()} 结果目录 {output}", flush=True)
-    config = dict(vars(args), group=group, policy=asdict(policy))
+    config = dict(vars(args), group=group, policy=asdict(policy) if policy else None)
     (output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
     metrics = train(args, output, policy)
     result = evaluate_training_day(output / "models", args.eval_date, compact_actions=True,
-                                   federated=True, algorithm="IDDPG")
+                                   federated=policy is not None, algorithm="IDDPG")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[{group}] {args.eval_date} 评估日系统成本 {result['system_cost_cny']:.2f} CNY", flush=True)
-    fixed_gamma = args.gamma if policy.compensate and not policy.adaptive else None
+    fixed_gamma = args.gamma if policy and policy.compensate and not policy.adaptive else None
     return dict(group=group, seed=args.seed, gamma=fixed_gamma, system_cost_cny=result["system_cost_cny"],
                 carbon_cost_cny=result["system_carbon_cost_cny"], **metrics,
                 **result["park_costs_cny"])
@@ -201,6 +202,7 @@ def main() -> None:
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
     policies = {
+        "IDDPG": None,
         "Async-FedAvg": Policy(weighting="equal"),
         "Async-Age": Policy(),
         "Async-Rate": Policy(weighting="rate"),
