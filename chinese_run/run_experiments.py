@@ -1,10 +1,12 @@
-"""第 4.3 节模块消融实验。按通信周期和种子分批运行，组内并行。"""
+"""第 4.3 节模块消融实验与第 4.4 节 Async-Comp 通信周期实验。"""
 
 import argparse
 import csv
 import json
+import multiprocessing
 import os
 import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from statistics import mean, stdev
@@ -13,7 +15,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chinese_run import run_async
 
 GROUPS = ["Async-FedAvg", "Async-Age", "Async-Comp-Equal", "Async-Comp"]
-OFFSETS = {24: [3, 9, 18, 24], 72: [9, 27, 54, 72]}
+PERIODS = [8, 16, 24, 48, 72]
+
+
+def run_batch(config: argparse.Namespace) -> list[dict]:
+    """执行一个周期和种子的训练，返回附带相对目录的各算法评估明细。"""
+    print(f"通信周期 {config.period}，随机种子 {config.seed}", flush=True)
+    batch = run_async.run_seed(config)
+    relative = str(batch.relative_to(config.output_root.parent))
+    with (batch / "summary.csv").open(encoding="utf-8", newline="") as stream:
+        return [dict(period=config.period, batch=relative, **row) for row in csv.DictReader(stream)]
 
 
 def save_results(root: Path, rows: list[dict]) -> None:
@@ -39,9 +50,10 @@ def save_results(root: Path, rows: list[dict]) -> None:
 def main() -> None:
     """使用同一训练及评估环境，对每个周期运行配对的随机种子。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=["ablation"], default="ablation")
-    parser.add_argument("--periods", nargs="+", type=int, choices=list(OFFSETS), default=list(OFFSETS))
-    parser.add_argument("--groups", nargs="+", choices=GROUPS, default=GROUPS)
+    parser.add_argument("--experiment", choices=["ablation", "period"], default="ablation",
+                        help="period 仅训练 Async-Comp，ablation 保留原模块消融实验")
+    parser.add_argument("--periods", nargs="+", type=int, help="通信周期，须为 8 的正整数倍")
+    parser.add_argument("--groups", nargs="+", choices=GROUPS, help="仅消融实验可选择其他算法")
     parser.add_argument("--seeds", nargs="+", type=int, default=list(range(5)))
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--gamma", type=float, default=0.3)
@@ -50,10 +62,17 @@ def main() -> None:
     parser.add_argument("--output-root", type=Path,
                         default=run_async.ROOT / "result/async_contribution/experiments")
     args = parser.parse_args()
+    period_only = args.experiment == "period"
+    if period_only and args.groups not in (None, ["Async-Comp"]):
+        parser.error("通信周期实验仅支持 Async-Comp，请省略 --groups")
+    args.groups = args.groups or (["Async-Comp"] if period_only else GROUPS)
+    args.periods = args.periods or (PERIODS if period_only else [24, 72])
+    if any(p <= 0 or p % 8 for p in args.periods):
+        parser.error("为保持四园区相对访问时刻不变，通信周期须为 8 的正整数倍")
     if len(set(args.seeds)) != len(args.seeds) or len(set(args.periods)) != len(args.periods):
         parser.error("种子和周期均不可重复，以免重复统计")
     if args.gamma <= 0:
-        parser.error("消融实验需使用正补偿系数")
+        parser.error("实验需使用正补偿系数")
 
     # 复用训练入口的参数校验和默认日期，避免两套训练配置发生偏差。
     config = run_async.parse_args([
@@ -62,26 +81,38 @@ def main() -> None:
         "--epochs", str(args.epochs), "--workers", str(args.workers),
         "--output-root", str(args.output_root),
     ])
-    root = config.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f") / "ablation"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    root = config.output_root / ("period/" + stamp if period_only else stamp + "/ablation")
     root.mkdir(parents=True)
     (root / "config.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
-    print(f"消融实验目录 {root}", flush=True)
+    print(f"实验目录 {root}", flush=True)
     os.chdir(run_async.ROOT)
     seeds = config.seeds
     del config.seeds
-    rows = []
+    jobs = []
+    # 周期实验按任务并行，避免单个任务内部再次创建进程池。
+    if period_only:
+        config.workers = 1
     for period in args.periods:
         config.period = period
-        config.offsets = OFFSETS[period]
+        config.offsets = [period * n // 8 for n in (1, 3, 6, 8)]
         config.output_root = root / f"period_{period}"
         for seed in seeds:
-            print(f"通信周期 {period}，随机种子 {seed}", flush=True)
-            batch = run_async.run_seed(argparse.Namespace(**vars(config), seed=seed))
-            with (batch / "summary.csv").open(encoding="utf-8", newline="") as stream:
-                for row in csv.DictReader(stream):
-                    rows.append(dict(period=period, batch=str(batch.relative_to(root)), **row))
+            jobs.append(argparse.Namespace(**vars(config), seed=seed))
+    rows = []
+    if period_only and args.workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs)),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            pending = [pool.submit(run_batch, job) for job in jobs]
+            for future in as_completed(pending):
+                rows.extend(future.result())
+                rows.sort(key=lambda row: (row["period"], int(row["seed"])))
+                save_results(root, rows)
+    else:
+        for job in jobs:
+            rows.extend(run_batch(job))
             save_results(root, rows)
-    print(f"消融实验完成，汇总表 {root / 'summary.csv'}")
+    print(f"实验完成，汇总表 {root / 'summary.csv'}")
 
 
 if __name__ == "__main__":
