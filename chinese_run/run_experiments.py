@@ -1,4 +1,4 @@
-"""第 4.3 节模块消融实验与第 4.4 节 Async-Comp 通信周期实验。"""
+"""第 4.3 节模块消融实验与第 4.4 节通信周期对比实验。"""
 
 import argparse
 import csv
@@ -51,9 +51,10 @@ def main() -> None:
     """使用同一训练及评估环境，对每个周期运行配对的随机种子。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", choices=["ablation", "period"], default="ablation",
-                        help="period 仅训练 Async-Comp，ablation 保留原模块消融实验")
+                        help="period 对比通信周期，ablation 进行模块消融实验")
     parser.add_argument("--periods", nargs="+", type=int, help="通信周期，须为 8 的正整数倍")
-    parser.add_argument("--groups", nargs="+", choices=GROUPS, help="仅消融实验可选择其他算法")
+    parser.add_argument("--groups", nargs="+", choices=GROUPS,
+                        help="选择一个或多个算法，周期实验默认 Async-Comp，消融实验默认全部")
     parser.add_argument("--seeds", nargs="+", type=int, default=list(range(5)))
     parser.add_argument("--epochs", type=int, default=8000)
     parser.add_argument("--gamma", type=float, default=0.3)
@@ -63,8 +64,6 @@ def main() -> None:
                         default=run_async.ROOT / "result/async_contribution/experiments")
     args = parser.parse_args()
     period_only = args.experiment == "period"
-    if period_only and args.groups not in (None, ["Async-Comp"]):
-        parser.error("通信周期实验仅支持 Async-Comp，请省略 --groups")
     args.groups = args.groups or (["Async-Comp"] if period_only else GROUPS)
     args.periods = args.periods or (PERIODS if period_only else [24, 72])
     if any(p <= 0 or p % 8 for p in args.periods):
