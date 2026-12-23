@@ -30,22 +30,23 @@ from flcore.train.train_common import (
 from flcore.utils.dispatch_evaluation import evaluate_training_day
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """检查通信时刻与日期，默认在训练起始日无噪声评估。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=2, help="最多同时训练的实验组数，设为 1 串行运行")
     parser.add_argument("--groups", nargs="+",
                         choices=["IDDPG", "Async-FedAvg", "Async-Age", "Async-Rate", "Async-Comp",
-                                 "Async-AdaptiveComp", "Async-RelativeRate", "A", "B"],
+                                 "Async-Comp-Equal", "Async-AdaptiveComp", "Async-RelativeRate", "A", "B"],
                         help="默认运行自适应补偿和相对速率两组")
     parser.add_argument("--alpha", type=float, default=10.0, help="相对漂移衰减系数")
     parser.add_argument("--smoothing", type=float, default=0.9, help="速率滑动平均的历史权重")
     coefficients = parser.add_mutually_exclusive_group()
-    coefficients.add_argument("--gamma", type=float, help="Async-Comp 单个固定系数，默认 0.5")
+    coefficients.add_argument("--gamma", type=float, help="两种固定轨迹补偿组的系数，默认 0.5")
     coefficients.add_argument("--gammas", nargs="+", type=float, help="为 Async-Comp 批量比较固定系数")
     parser.add_argument("--trial-ratio", type=float, default=0.05, help="仅旧 B 组使用")
     parser.add_argument("--epochs", type=int, default=8000)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seeds", "--seed", nargs="+", type=int, default=[0],
+                        help="按顺序运行一个或多个随机种子，每个种子独立保存结果，默认 0")
     parser.add_argument("--train-days", type=int, default=1)
     parser.add_argument("--train-date", default="2019-01-01")
     parser.add_argument("--eval-date", help="单日评估日期，默认与 --train-date 一致")
@@ -55,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--half-life", type=float, default=24, help="缓存半衰期（环境步）")
     parser.add_argument("--self-score", type=float, default=1.0, help="本地基准分")
     parser.add_argument("--output-root", type=Path, default=ROOT / "result" / "async_contribution")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.groups is None:
         args.groups = ["Async-Comp"] if args.gammas or args.gamma is not None else [
             "Async-AdaptiveComp", "Async-RelativeRate"
@@ -77,8 +78,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("实验组不可重复")
     if not 0 < args.trial_ratio < 1:
         parser.error("试聚合比例应在 (0,1)")
-    if min(args.epochs, args.train_days) < 1 or not 0 <= args.seed < 2**32:
-        parser.error("训练回合和天数须为正，种子须在 0 到 2^32-1 之间")
+    if min(args.epochs, args.train_days) < 1:
+        parser.error("训练回合和天数须为正")
+    if not all(0 <= seed < 2**32 for seed in args.seeds):
+        parser.error("--seeds 中的每个种子须在 0 到 2^32-1 之间")
     if len(set(args.offsets)) != 4 or not all(1 <= n <= args.period for n in args.offsets):
         parser.error("四个访问步必须互异且在 1 至 period 内")
     if not all(math.isfinite(x) and x > 0 for x in (args.half_life, args.self_score)):
@@ -195,10 +198,8 @@ def save_summary(output: Path, groups: list[str], rows: dict[str, dict]) -> None
     temporary.replace(output / "summary.csv")
 
 
-def main() -> None:
-    """按实验组分配进程，组内沿用原训练与通信调度。"""
-    args = parse_args()
-    os.chdir(ROOT)
+def run_seed(args: argparse.Namespace) -> Path:
+    """为单个随机种子创建独立结果目录，按实验组分配进程。"""
     output = args.output_root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
     policies = {
@@ -207,6 +208,7 @@ def main() -> None:
         "Async-Age": Policy(),
         "Async-Rate": Policy(weighting="rate"),
         "Async-Comp": Policy(compensate=True),
+        "Async-Comp-Equal": Policy(weighting="equal", compensate=True),
         "Async-AdaptiveComp": Policy(compensate=True, adaptive=True),
         "Async-RelativeRate": Policy(weighting="relative_rate"),
         "A": Policy(weighting="legacy"),
@@ -231,7 +233,7 @@ def main() -> None:
         for group in groups:
             rows[group] = run_group(*jobs[group])
             save_summary(output, groups, rows)
-        return
+        return output
 
     # 使用 spawn，避免子进程继承已初始化的 CUDA 上下文。
     failures = []
@@ -249,6 +251,18 @@ def main() -> None:
     if failures:
         names = ", ".join(group for group, _ in failures)
         raise RuntimeError(f"以下实验组运行失败 {names}") from failures[0][1]
+    return output
+
+
+def main() -> None:
+    """依次运行各个种子，保留原有单种子配置格式和组间并行方式。"""
+    args = parse_args()
+    os.chdir(ROOT)
+    seeds = args.seeds
+    del args.seeds
+    for index, seed in enumerate(seeds, 1):
+        print(f"[{index}/{len(seeds)}] 随机种子 {seed}", flush=True)
+        run_seed(argparse.Namespace(**vars(args), seed=seed))
 
 
 if __name__ == "__main__":
