@@ -57,7 +57,9 @@ def main() -> None:
                         help="选择一个或多个算法，周期实验默认 Async-Comp，消融实验默认全部")
     parser.add_argument("--seeds", nargs="+", type=int, default=list(range(5)))
     parser.add_argument("--epochs", type=int, default=8000)
-    parser.add_argument("--gamma", type=float, default=0.3)
+    parser.add_argument("--gamma", type=float, default=0.3, help="通信周期实验的基准补偿系数")
+    parser.add_argument("--gammas", nargs="+", type=float,
+                        help="额外在周期 24 下运行 Async-Comp，自动跳过已有的基准系数")
     parser.add_argument("--half-life", type=float, default=24)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--output-root", type=Path,
@@ -72,6 +74,11 @@ def main() -> None:
         parser.error("种子和周期均不可重复，以免重复统计")
     if args.gamma <= 0:
         parser.error("实验需使用正补偿系数")
+    if args.gammas:
+        if not period_only or "Async-Comp" not in args.groups:
+            parser.error("--gammas 仅适用于包含 Async-Comp 的周期实验")
+        if not all(0 <= g <= 1 for g in args.gammas):
+            parser.error("--gammas 中的系数须在 [0, 1] 内")
 
     # 复用训练入口的参数校验和默认日期，避免两套训练配置发生偏差。
     config = run_async.parse_args([
@@ -98,6 +105,17 @@ def main() -> None:
         config.output_root = root / f"period_{period}"
         for seed in seeds:
             jobs.append(argparse.Namespace(**vars(config), seed=seed))
+    # 基准周期已运行的系数直接复用。额外系数各占一个任务，共享进程数上限。
+    for gamma in dict.fromkeys(args.gammas or []):
+        if 24 in args.periods and gamma == args.gamma:
+            continue
+        for seed in seeds:
+            job = argparse.Namespace(**vars(config), seed=seed)
+            job.period, job.offsets = 24, [3, 9, 18, 24]
+            job.output_root = root / "period_24"
+            job.groups = ["Async-Comp"]
+            job.gamma, job.gammas = gamma, [gamma]
+            jobs.append(job)
     rows = []
     if period_only and args.workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs)),
