@@ -49,6 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--sequence-length", "--seq-len", type=int, default=8,
                         help="两个 GRU 模型共用的历史步数")
+    parser.add_argument("--gating", action=argparse.BooleanOptionalAction, default=True,
+                        help="CentralizedActor 默认使用自适应残差门控，--no-gating 运行原结构")
     parser.add_argument("--batch-size", type=int, default=default_presets().algo_kwargs["batch_size"])
     parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
     args = parser.parse_args()
@@ -80,7 +82,7 @@ def train_one(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if algorithm == "CentralizedActor":
         shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
-                           action_dims=action_dims, **params)
+                           action_dims=action_dims, use_gating=args.gating, **params)
         splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
@@ -96,6 +98,8 @@ def train_one(
     directory.mkdir()
     save_action_config(directory, env)
     rewards = np.zeros((len(agents), args.epochs), dtype=np.float32)
+    gate_episodes: list[int] = []
+    gate_history: list[np.ndarray] = []
     steps = 0
     print(f"开始训练 {algorithm}，设备 {device}，输出目录 {directory}", flush=True)
     for episode in range(args.epochs):
@@ -103,6 +107,7 @@ def train_one(
         obs = list_by_agents(obs_dict, agents)
         if algorithm == "CentralizedActor":
             window = np.repeat(flatten_obs(obs)[None, :], args.sequence_length, axis=0)
+            gate_steps: list[torch.Tensor] = []
         elif algorithm == "IndependentGRU":
             histories = [deque([frame], maxlen=args.sequence_length) for frame in obs]
 
@@ -112,6 +117,9 @@ def train_one(
                 actions = [env.action_spaces[name].sample() for name in agents]
             elif algorithm == "CentralizedActor":
                 actions = np.split(shared.select_action(window, noise_scale=noise), splits)
+                if args.gating:
+                    # 只统计实际调用策略的时刻，随机预热没有对应的门值。
+                    gate_steps.append(torch.stack([fusion.last_gate for fusion in shared.actor.fusions]))
             elif algorithm == "MADDPG":
                 actions = multi.select_actions(obs, noise_scale=noise)
             else:
@@ -144,12 +152,20 @@ def train_one(
                 break
 
         rewards[:, episode] *= 24 / (t + 1)
+        if algorithm == "CentralizedActor" and gate_steps:
+            gate_episodes.append(episode + 1)
+            gate_history.append(torch.stack(gate_steps).mean(dim=0).cpu().numpy())
         print(f"{algorithm} {episode + 1}/{args.epochs} 日均总奖励 {rewards[:, episode].sum():.4f}",
               flush=True)
 
     models = directory / "models"
     if algorithm == "CentralizedActor":
         shared.save(str(models))
+        if gate_history:
+            # 逐特征均值为 [园区, 有策略动作的回合, 特征]，回合号从 1 开始。
+            features = np.stack(gate_history, axis=1)
+            np.savez(directory / "gates.npz", episodes=gate_episodes, agents=agents,
+                     feature_mean=features, gate_mean=features.mean(axis=-1))
     elif algorithm == "MADDPG":
         multi.save_to_directory(str(models), fed=False)
     else:

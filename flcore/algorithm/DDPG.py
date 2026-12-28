@@ -48,12 +48,14 @@ class DDPGAgent:
         device: str | None = None,
         obs_dims: list[int] | None = None,
         action_dims: list[int] | None = None,
+        use_gating: bool = True,
     ):
         """
         初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
 
         ``obs_dims`` 和 ``action_dims`` 描述各园区在联合向量中的切分方式。
         未提供时退化为单分支结构，以兼容原有的直接实例化调用。
+        use_gating 控制在线和目标策略是否同时使用本地残差门控。
         """
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         resolved_obs_dims = [state_dim] if obs_dims is None else list(obs_dims)
@@ -72,17 +74,19 @@ class DDPGAgent:
             resolved_obs_dims,
             resolved_action_dims,
             max_action=max_action,
+            use_gating=use_gating,
         ).to(self.device)
         self.actor_target = StructuredCentralizedActor(
             resolved_obs_dims,
             resolved_action_dims,
             max_action=max_action,
+            use_gating=use_gating,
         ).to(self.device)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
         self.head_optimizers = [
-            optim.Adam([*gru.parameters(), *head.parameters()], lr=lr_actor)
-            for gru, head in zip(self.actor.head, self.actor.action_heads)
+            optim.Adam(self.actor.local_parameters(i), lr=lr_actor)
+            for i in range(len(resolved_obs_dims))
         ]
 
         self.n_agents = len(resolved_obs_dims)
@@ -218,9 +222,10 @@ class DDPGAgent:
         self.actor.zero_grad(set_to_none=True)
         self.global_critic.requires_grad_(False)
         self.actor.head.requires_grad_(False)
+        self.actor.fusions.requires_grad_(False)
         self.actor.action_heads.requires_grad_(False)
         try:
-            # 冻结头部参数但保留对输入特征的导数，中心信号才能穿过头部回到主干。
+            # 门控参数固定，但保留门值对共享特征的导数，让全局梯度穿过融合层。
             actions = self._joint_actions(states, self.actor)
             loss = -self.global_critic(_last_frame(states), actions).mean()
             loss.backward()
@@ -228,12 +233,13 @@ class DDPGAgent:
             self.backbone_optimizer.step()
         finally:
             self.actor.action_heads.requires_grad_(True)
+            self.actor.fusions.requires_grad_(True)
             self.actor.head.requires_grad_(True)
             self.global_critic.requires_grad_(True)
             self.backbone_optimizer.zero_grad(set_to_none=True)
 
     def _update_heads(self, states: torch.Tensor) -> None:
-        """拆分联合观测，使用园区 Q 更新对应 GRU 和动作头，保持主干参数固定。"""
+        """使用园区 Q 更新对应 GRU、门控和动作头，保持主干参数固定。"""
         self.actor.zero_grad(set_to_none=True)
         local_obs = torch.split(states, self.obs_dims, dim=-1)
         # 仅冻结主干参数，保留经过主干回传到本地 GRU 的梯度。

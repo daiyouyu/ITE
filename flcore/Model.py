@@ -65,9 +65,34 @@ class GRU_Actor(nn.Module):
         return out
 
 
+class GatedResidualFusion(nn.Module):
+    """园区独立的逐特征门控，保留本地特征并调节共享主干的增量。"""
+
+    def __init__(self, hidden_dim: int, global_hidden_dim: int) -> None:
+        super().__init__()
+        # 默认两路均为 128 维，只有自定义宽度不同时才投影本地残差。
+        self.projection = (
+            nn.Identity() if hidden_dim == global_hidden_dim
+            else nn.Linear(hidden_dim, global_hidden_dim)
+        )
+        self.gate = nn.Sequential(
+            nn.Linear(hidden_dim + global_hidden_dim, global_hidden_dim),
+            nn.Sigmoid(),
+        )
+        self.last_gate: torch.Tensor | None = None
+
+    def forward(self, local: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+        """融合同批次的本地和共享特征，返回与共享特征等宽的向量。"""
+        gate = self.gate(torch.cat((local, shared), dim=-1))
+        # 只记录在线选动作时的门值，避免把训练回放批次混入策略统计。
+        if not torch.is_grad_enabled() and gate.size(0) == 1:
+            self.last_gate = gate[0].detach()
+        return self.projection(local) + gate * shared
+
+
 class StructuredCentralizedActor(nn.Module):
     """
-    本地观测经过园区独立 GRU、共享主干和园区专属动作头，输出该园区的动作。
+    使用园区独立门控融合 GRU 和共享主干特征，再由园区专属动作头生成动作。
 
     各园区观测必须具有相同维度及字段语义；主干只有一份参数，
     每次调用仅处理指定园区的观测，不融合其他园区的信息。
@@ -79,6 +104,7 @@ class StructuredCentralizedActor(nn.Module):
         local_hidden_dim: 主干第一层宽度。
         global_hidden_dim: 主干输出和动作头隐藏层宽度。
         hidden_dim: 各园区 GRU 的隐藏状态维度。
+        use_gating: 关闭时仅将共享特征送入动作头，可加载原无门控权重。
     """
 
     def __init__(
@@ -89,6 +115,7 @@ class StructuredCentralizedActor(nn.Module):
         local_hidden_dim: int = 256,
         global_hidden_dim: int = 128,
         hidden_dim: int = 128,
+        use_gating: bool = True,
     ) -> None:
         super().__init__()
         self.obs_dims = tuple(int(dim) for dim in obs_dims)
@@ -120,6 +147,18 @@ class StructuredCentralizedActor(nn.Module):
             )
             for action_dim in self.action_dims
         )
+        self.fusions = nn.ModuleList()
+        if use_gating:
+            self.fusions.extend(
+                GatedResidualFusion(hidden_dim, global_hidden_dim) for _ in self.obs_dims
+            )
+
+    def local_parameters(self, agent_index: int) -> list[nn.Parameter]:
+        """返回指定园区由本地 Critic 优化的参数，不包含共享主干。"""
+        modules = [self.head[agent_index], self.action_heads[agent_index]]
+        if self.fusions:
+            modules.append(self.fusions[agent_index])
+        return [parameter for module in modules for parameter in module.parameters()]
 
     def forward(self, obs: torch.Tensor, agent_index: int) -> torch.Tensor:
         """
@@ -142,7 +181,10 @@ class StructuredCentralizedActor(nn.Module):
         # 回放池中的批次样本相互独立，不能让 GRU 沿批次维传递隐藏状态。
         sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
         _, hidden = self.head[agent_index](sequence)
-        features = self.backbone(hidden[-1])
+        local = hidden[-1]
+        features = self.backbone(local)
+        if self.fusions:
+            features = self.fusions[agent_index](local, features)
         actions = self.action_heads[agent_index](features) * self.max_action
         return actions.squeeze(0) if obs.ndim == 1 else actions
 
