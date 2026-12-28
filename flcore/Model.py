@@ -110,11 +110,11 @@ class StructuredCentralizedActor(nn.Module):
             nn.ReLU(),
             nn.Linear(local_hidden_dim, global_hidden_dim),
             nn.ReLU(),
+            nn.Linear(global_hidden_dim, global_hidden_dim),
+            nn.ReLU(),
         )
         self.action_heads = nn.ModuleList(
             nn.Sequential(
-                nn.Linear(global_hidden_dim, global_hidden_dim),
-                nn.ReLU(),
                 nn.Linear(global_hidden_dim, action_dim),
                 nn.Tanh(),
             )
