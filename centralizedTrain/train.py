@@ -1,0 +1,198 @@
+"""四园区共享主干、MADDPG 和独立 GRU-DDPG 对比训练。"""
+
+import argparse
+import json
+import random
+import sys
+from collections import deque
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if not __package__ and str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from flcore.Env.multi_env import MultiBatteryCoordinator
+from flcore.algorithm.DDPG import DDPGAgent
+from flcore.algorithm.MADDPG import MADDPG
+from flcore.train.train_common import (
+    Presets, default_presets, flatten_actions, flatten_obs, infer_dims,
+    list_by_agents, load_series_split, save_action_config,
+)
+from single_run.gru_ddpg import GRUDDPG
+
+
+ALGORITHMS = ("CentralizedActor", "MADDPG", "IndependentGRU")
+RESULT_ROOT = ROOT / "result" / "CentralizedActor"
+
+
+def algorithm_name(value: str) -> str:
+    """统一命令行算法名，兼容单园区入口的 GRU-DDPG 写法。"""
+    if value.lower() in ("gru", "gru-ddpg"):
+        return "IndependentGRU"
+    return next((name for name in ALGORITHMS if name.lower() == value.lower()), value)
+
+
+def parse_args() -> argparse.Namespace:
+    """读取训练参数，校验回合长度、随机种子和回放容量。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", "--algo", type=algorithm_name, choices=ALGORITHMS,
+                        dest="algorithms", nargs="+", action="extend",
+                        help="可多选或重复指定，默认依次运行全部算法")
+    parser.add_argument("--epochs", "--episodes", "-e", type=int, default=1000)
+    parser.add_argument("--train-date", default="2019-01-01", help="连续训练起始日期 YYYY-MM-DD")
+    parser.add_argument("--train-days", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--sequence-length", "--seq-len", type=int, default=8,
+                        help="两个 GRU 模型共用的历史步数")
+    parser.add_argument("--batch-size", type=int, default=default_presets().algo_kwargs["batch_size"])
+    parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
+    args = parser.parse_args()
+    args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if min(args.epochs, args.train_days, args.sequence_length, args.batch_size) < 1:
+        parser.error("轮数、天数、序列长度和批量大小都必须为正数")
+    if not 0 <= args.seed < 2**32:
+        parser.error("随机种子必须在 0 到 2^32-1 之间")
+    if args.batch_size > default_presets().algo_kwargs["buffer_size"]:
+        parser.error("批量大小超过回放池容量")
+    if args.epochs * args.train_days * 24 < args.batch_size:
+        parser.error("总步数不足一个训练批次，请增加轮数或减小 --batch-size")
+    return args
+
+
+def train_one(
+    algorithm: str, env: MultiBatteryCoordinator, presets: Presets,
+    args: argparse.Namespace, directory: Path,
+) -> np.ndarray:
+    """在同一四园区环境配置下训练指定算法，保存权重并返回 [园区, 回合] 日均奖励。
+
+    各算法使用相同的预热、探索衰减和更新频率。历史窗口仅在当前回合内滚动，
+    首帧重复填充，避免把上一回合末尾的状态带入新回合。
+    """
+    obs_dims, action_dims, bounds, agents = infer_dims(env)
+    for i, name in enumerate(agents):
+        env.action_spaces[name].seed(args.seed + i)
+    params = presets.algo_kwargs
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if algorithm == "CentralizedActor":
+        shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
+                           action_dims=action_dims, **params)
+        splits = np.cumsum(action_dims)[:-1]
+    elif algorithm == "MADDPG":
+        # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
+        multi = MADDPG(obs_dims, action_dims, bounds, shared_obs_indices=[-2], **params)
+    elif algorithm == "IndependentGRU":
+        local = [
+            GRUDDPG(obs_dim, action_dim, device, sequence_length=args.sequence_length, **params)
+            for obs_dim, action_dim in zip(obs_dims, action_dims)
+        ]
+    else:
+        raise ValueError(f"未知算法 {algorithm}")
+
+    directory.mkdir()
+    save_action_config(directory, env)
+    rewards = np.zeros((len(agents), args.epochs), dtype=np.float32)
+    steps = 0
+    print(f"开始训练 {algorithm}，设备 {device}，输出目录 {directory}", flush=True)
+    for episode in range(args.epochs):
+        obs_dict, _ = env.reset()
+        obs = list_by_agents(obs_dict, agents)
+        if algorithm == "CentralizedActor":
+            window = np.repeat(flatten_obs(obs)[None, :], args.sequence_length, axis=0)
+        elif algorithm == "IndependentGRU":
+            histories = [deque([frame], maxlen=args.sequence_length) for frame in obs]
+
+        for t in range(env.T):
+            noise = 0.3 * (1 - steps / max(1, args.epochs * env.T - 1))
+            if steps < presets.noise_warmup_steps:
+                actions = [env.action_spaces[name].sample() for name in agents]
+            elif algorithm == "CentralizedActor":
+                actions = np.split(shared.select_action(window, noise_scale=noise), splits)
+            elif algorithm == "MADDPG":
+                actions = multi.select_actions(obs, noise_scale=noise)
+            else:
+                actions = [model.act(history, noise) for model, history in zip(local, histories)]
+
+            following, reward_dict, terminated, truncated, _ = env.step(dict(zip(agents, actions)))
+            next_obs = list_by_agents(following, agents)
+            reward = list_by_agents(reward_dict, agents)
+            done = [bool(terminated[a] or truncated[a]) for a in agents]
+
+            if algorithm == "CentralizedActor":
+                # 新建窗口，避免后续滚动改变已写入回放池的历史。
+                next_window = np.concatenate((window[1:], flatten_obs(next_obs)[None, :]))
+                shared.add_to_replay_buffer(window, flatten_actions(actions), reward, next_window, all(done))
+                shared.train()
+                window = next_window
+            elif algorithm == "MADDPG":
+                multi.replay.add(flatten_obs(obs), flatten_actions(actions), reward, flatten_obs(next_obs), done)
+                multi.update(record_descriptors=False)
+            else:
+                for i, model in enumerate(local):
+                    model.remember(obs[i], actions[i], reward[i], next_obs[i], done[i])
+                    model.update()
+                    histories[i].append(next_obs[i])
+
+            steps += 1
+            rewards[:, episode] += reward
+            obs = next_obs
+            if all(done):
+                break
+
+        rewards[:, episode] *= 24 / (t + 1)
+        print(f"{algorithm} {episode + 1}/{args.epochs} 日均总奖励 {rewards[:, episode].sum():.4f}",
+              flush=True)
+
+    models = directory / "models"
+    if algorithm == "CentralizedActor":
+        shared.save(str(models))
+    elif algorithm == "MADDPG":
+        multi.save_to_directory(str(models), fed=False)
+    else:
+        models.mkdir()
+        for i, model in enumerate(local):
+            torch.save(model.actor.state_dict(), models / f"False_actor_{i}.pth")
+            torch.save(model.critic.state_dict(), models / f"False_critic_{i}.pth")
+    np.savez(directory / "rewards.npz", rewards=rewards)
+    return rewards
+
+
+def main() -> None:
+    """按同一数据区间和种子依次训练各组，保留逐组结果及绘图汇总文件。"""
+    args = parse_args()
+    if not torch.cuda.is_available():
+        # 小型 GRU 和 MLP 频繁交替更新，限制 CPU 线程以减少并行调度开销。
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+    presets = default_presets()
+    presets.algo_kwargs["batch_size"] = args.batch_size
+    data = ROOT / "data" / "IES_data"
+    series, *_ = load_series_split(
+        data / "G_demand.csv", data / "H_demand.csv", train_days=args.train_days,
+        test_days=0, train_start_date=args.train_date,
+    )
+    output = args.output or RESULT_ROOT / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output.mkdir(parents=True, exist_ok=False)
+    config = {**vars(args), "output": str(output),
+              "algo_kwargs": presets.algo_kwargs, "noise_warmup_steps": presets.noise_warmup_steps}
+    (output / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    results = {}
+    for name in args.algorithms:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        with closing(MultiBatteryCoordinator(series, **presets.env_kwargs)) as env:
+            results[name] = train_one(name, env, presets, args, output / name)
+        np.savez(output / "result_arrays.npz", **results)
+
+    if args.output is None:
+        # 现有 plot_epresult.py 从固定路径读取最近一次完整运行的曲线。
+        np.savez(RESULT_ROOT / "result_arrays.npz", **results)
+    print(f"训练完成，结果保存在 {output}")
+
+
+if __name__ == "__main__":
+    main()

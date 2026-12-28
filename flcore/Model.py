@@ -67,7 +67,7 @@ class GRU_Actor(nn.Module):
 
 class StructuredCentralizedActor(nn.Module):
     """
-    本地观测经过共享主干和园区专属头部，输出该园区的动作。
+    本地观测经过园区独立 GRU、共享主干和园区专属动作头，输出该园区的动作。
 
     各园区观测必须具有相同维度及字段语义；主干只有一份参数，
     每次调用仅处理指定园区的观测，不融合其他园区的信息。
@@ -78,6 +78,7 @@ class StructuredCentralizedActor(nn.Module):
         max_action: Actor 输出动作的绝对值上限。
         local_hidden_dim: 主干第一层宽度。
         global_hidden_dim: 主干输出和动作头隐藏层宽度。
+        hidden_dim: 各园区 GRU 的隐藏状态维度。
     """
 
     def __init__(
@@ -85,8 +86,9 @@ class StructuredCentralizedActor(nn.Module):
         obs_dims: Sequence[int],
         action_dims: Sequence[int],
         max_action: float = 1.0,
-        local_hidden_dim: int = 64,
+        local_hidden_dim: int = 256,
         global_hidden_dim: int = 128,
+        hidden_dim: int = 128,
     ) -> None:
         super().__init__()
         self.obs_dims = tuple(int(dim) for dim in obs_dims)
@@ -99,8 +101,12 @@ class StructuredCentralizedActor(nn.Module):
             raise ValueError("共享主干要求各园区观测维度一致，且字段语义对齐")
 
         self.max_action = float(max_action)
+        self.head = nn.ModuleList(
+            nn.GRU(obs_dim, hidden_dim, batch_first=True)
+            for obs_dim in self.obs_dims
+        )
         self.backbone = nn.Sequential(
-            nn.Linear(self.obs_dims[0], local_hidden_dim),
+            nn.Linear(hidden_dim, local_hidden_dim),
             nn.ReLU(),
             nn.Linear(local_hidden_dim, global_hidden_dim),
             nn.ReLU(),
@@ -119,18 +125,26 @@ class StructuredCentralizedActor(nn.Module):
         """
         根据本地观测和园区索引生成该园区动作。
 
-        obs 最后一维必须等于该园区观测维度；返回最后一维为该园区动作维度。
+        obs 支持单条 [D]、单步批次 [B, D] 和序列批次 [B, T, D]。
+        每条序列只输出最后一步的动作，单条输入返回一维动作。
         园区索引越界或观测维度不匹配时抛出 ValueError。
         """
         if not 0 <= agent_index < len(self.obs_dims):
             raise ValueError(f"园区索引越界: agent_index={agent_index}")
+        if obs.ndim not in (1, 2, 3) or (obs.ndim == 3 and obs.size(1) == 0):
+            raise ValueError(f"观测应为 [D]、[B, D] 或 [B, T, D]，且 T > 0，实际为 {obs.shape}")
         if obs.shape[-1] != self.obs_dims[agent_index]:
             raise ValueError(
                 f"本地观测维度不匹配: expected={self.obs_dims[agent_index]}, "
                 f"actual={obs.shape[-1]}"
             )
 
-        return self.action_heads[agent_index](self.backbone(obs)) * self.max_action
+        # 回放池中的批次样本相互独立，不能让 GRU 沿批次维传递隐藏状态。
+        sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
+        _, hidden = self.head[agent_index](sequence)
+        features = self.backbone(hidden[-1])
+        actions = self.action_heads[agent_index](features) * self.max_action
+        return actions.squeeze(0) if obs.ndim == 1 else actions
 
 class Critic(nn.Module):
     """Centralized critic: input = concat(all_obs, all_actions)"""

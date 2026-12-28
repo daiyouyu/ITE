@@ -10,6 +10,12 @@ from pathlib import Path
 #导入模型
 from flcore.Model import Critic, StructuredCentralizedActor
 
+
+def _last_frame(states: torch.Tensor) -> torch.Tensor:
+    """为单步 Critic 取序列末帧，兼容原来的二维单步批次。"""
+    return states[:, -1] if states.ndim == 3 else states
+
+
 # 定义经验回放池
 class ReplayBuffer:
     def __init__(self, max_size):
@@ -75,8 +81,8 @@ class DDPGAgent:
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
         self.head_optimizers = [
-            optim.Adam(head.parameters(), lr=lr_actor)
-            for head in self.actor.action_heads
+            optim.Adam([*gru.parameters(), *head.parameters()], lr=lr_actor)
+            for gru, head in zip(self.actor.head, self.actor.action_heads)
         ]
 
         self.n_agents = len(resolved_obs_dims)
@@ -120,8 +126,10 @@ class DDPGAgent:
         self, observation: np.ndarray, agent_index: int,
         explore: bool = True, noise_scale: float | None = None,
     ) -> np.ndarray:
-        """仅根据指定园区的观测生成动作；无探索时确定性输出，索引须有效。"""
+        """接收指定园区的单帧 [D] 或历史窗口 [T, D]，返回单个动作向量。"""
         obs = torch.as_tensor(observation, dtype=torch.float32, device=self.device)
+        if obs.ndim == 2:
+            obs = obs.unsqueeze(0)
         action = self.actor(obs, agent_index).cpu().numpy().flatten()
         if explore:
             scale = self.expl_noise_std if noise_scale is None else float(noise_scale)
@@ -161,16 +169,18 @@ class DDPGAgent:
         rewards = rewards.reshape(self.batch_size, self.n_agents)
         next_states = torch.as_tensor(next_states, dtype=torch.float32, device=self.device)
         dones = torch.as_tensor(dones, dtype=torch.float32, device=self.device).unsqueeze(1)      # (B,1)
-        # 回放按固定园区顺序拆分，园区评价器仅使用自己的 transition 分量。
-        local_states = torch.split(states, self.obs_dims, dim=-1)
+        # Actor 保留历史窗口，Critic 只评价与动作和奖励对应的最后一帧。
+        current = _last_frame(states)
+        following = _last_frame(next_states)
+        local_states = torch.split(current, self.obs_dims, dim=-1)
         local_actions = torch.split(actions, self.action_dims, dim=-1)
-        local_next_states = torch.split(next_states, self.obs_dims, dim=-1)
+        local_next_states = torch.split(following, self.obs_dims, dim=-1)
 
         with torch.no_grad():
             next_actions = self._joint_actions(next_states, self.actor_target)
             local_next_actions = torch.split(next_actions, self.action_dims, dim=-1)
             global_target = rewards.sum(dim=1, keepdim=True) + (1.0 - dones) * self.gamma \
-                * self.global_critic_target(next_states, next_actions)
+                * self.global_critic_target(following, next_actions)
             target_values = [
                 rewards[:, i:i + 1] + (1.0 - dones) * self.gamma
                 * target(local_next_states[i], local_next_actions[i])
@@ -181,7 +191,7 @@ class DDPGAgent:
             [self.global_critic, *self.critics],
             [self.global_critic_optimizer, *self.critic_optimizers],
             [global_target, *target_values],
-            [states, *local_states],
+            [current, *local_states],
             [actions, *local_actions],
         ):
             critic_loss = nn.MSELoss()(critic(critic_states, critic_actions), target_q)
@@ -207,46 +217,51 @@ class DDPGAgent:
         """中心 Q 更新共享主干；states 为联合观测，头部及 Critic 参数保持固定。"""
         self.actor.zero_grad(set_to_none=True)
         self.global_critic.requires_grad_(False)
+        self.actor.head.requires_grad_(False)
         self.actor.action_heads.requires_grad_(False)
         try:
             # 冻结头部参数但保留对输入特征的导数，中心信号才能穿过头部回到主干。
             actions = self._joint_actions(states, self.actor)
-            loss = -self.global_critic(states, actions).mean()
+            loss = -self.global_critic(_last_frame(states), actions).mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.actor.backbone.parameters(), 1.0)
             self.backbone_optimizer.step()
         finally:
             self.actor.action_heads.requires_grad_(True)
+            self.actor.head.requires_grad_(True)
             self.global_critic.requires_grad_(True)
             self.backbone_optimizer.zero_grad(set_to_none=True)
 
     def _update_heads(self, states: torch.Tensor) -> None:
-        """拆分 states 为本地观测，园区 Q 仅更新对应头部；主干特征停止梯度。"""
+        """拆分联合观测，使用园区 Q 更新对应 GRU 和动作头，保持主干参数固定。"""
         self.actor.zero_grad(set_to_none=True)
         local_obs = torch.split(states, self.obs_dims, dim=-1)
-        # 用更新后的主干重新计算特征并停止梯度，避免局部目标更新共享参数。
-        with torch.no_grad():
-            features = [self.actor.backbone(obs) for obs in local_obs]
+        # 仅冻结主干参数，保留经过主干回传到本地 GRU 的梯度。
+        self.actor.backbone.requires_grad_(False)
         self.critics.requires_grad_(False)
         try:
-            for i, (head, critic, optimizer) in enumerate(zip(
-                self.actor.action_heads, self.critics, self.head_optimizers,
-            )):
-                local_action = head(features[i]) * self.max_action
-                loss = -critic(local_obs[i], local_action).mean()
+            for i, (critic, optimizer) in enumerate(zip(self.critics, self.head_optimizers)):
+                local_action = self.actor(local_obs[i], i)
+                loss = -critic(_last_frame(local_obs[i]), local_action).mean()
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(optimizer.param_groups[0]["params"], 1.0)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
         finally:
             self.critics.requires_grad_(True)
+            self.actor.backbone.requires_grad_(True)
 
     def add_to_replay_buffer(self, state, action, reward, next_state, done):
-        """将联合 transition 写入回放池，并分别保留各环境的 reward。"""
-        state = np.asarray(state, dtype=np.float32).reshape(-1)
+        """保存联合单帧 [S] 或定长窗口 [T, S]，同一回放池内的形状须一致。"""
+        state = np.asarray(state, dtype=np.float32)
         action = np.asarray(action, dtype=np.float32).reshape(-1)
-        next_state = np.asarray(next_state, dtype=np.float32).reshape(-1)
+        next_state = np.asarray(next_state, dtype=np.float32)
+        if (state.shape != next_state.shape or state.ndim not in (1, 2)
+                or state.size == 0 or state.shape[-1] != sum(self.obs_dims)):
+            raise ValueError(f"联合观测形状错误: state={state.shape}, next_state={next_state.shape}")
+        if self.replay_buffer.size() and state.shape != self.replay_buffer.buffer[-1][0].shape:
+            raise ValueError("同一回放池中的观测窗口长度必须一致")
         reward = np.asarray(reward, dtype=np.float32).reshape(-1)
         if reward.size != self.n_agents:
             raise ValueError(
