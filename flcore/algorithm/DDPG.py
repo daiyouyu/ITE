@@ -49,6 +49,7 @@ class DDPGAgent:
         obs_dims: list[int] | None = None,
         action_dims: list[int] | None = None,
         use_gating: bool = True,
+        use_layer_norm: bool = True,
     ):
         """
         初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
@@ -56,6 +57,7 @@ class DDPGAgent:
         ``obs_dims`` 和 ``action_dims`` 描述各园区在联合向量中的切分方式。
         未提供时退化为单分支结构，以兼容原有的直接实例化调用。
         use_gating 控制在线和目标策略是否同时使用本地残差门控。
+        use_layer_norm 控制两路特征归一化，加载旧权重时设为 False。
         """
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         resolved_obs_dims = [state_dim] if obs_dims is None else list(obs_dims)
@@ -75,12 +77,14 @@ class DDPGAgent:
             resolved_action_dims,
             max_action=max_action,
             use_gating=use_gating,
+            use_layer_norm=use_layer_norm,
         ).to(self.device)
         self.actor_target = StructuredCentralizedActor(
             resolved_obs_dims,
             resolved_action_dims,
             max_action=max_action,
             use_gating=use_gating,
+            use_layer_norm=use_layer_norm,
         ).to(self.device)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
@@ -222,6 +226,7 @@ class DDPGAgent:
         self.actor.zero_grad(set_to_none=True)
         self.global_critic.requires_grad_(False)
         self.actor.head.requires_grad_(False)
+        self.actor.local_norms.requires_grad_(False)
         self.actor.fusions.requires_grad_(False)
         self.actor.action_heads.requires_grad_(False)
         try:
@@ -235,6 +240,7 @@ class DDPGAgent:
             self.actor.action_heads.requires_grad_(True)
             self.actor.fusions.requires_grad_(True)
             self.actor.head.requires_grad_(True)
+            self.actor.local_norms.requires_grad_(True)
             self.global_critic.requires_grad_(True)
             self.backbone_optimizer.zero_grad(set_to_none=True)
 

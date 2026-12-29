@@ -104,7 +104,8 @@ class StructuredCentralizedActor(nn.Module):
         local_hidden_dim: 主干第一层宽度。
         global_hidden_dim: 主干输出和动作头隐藏层宽度。
         hidden_dim: 各园区 GRU 的隐藏状态维度。
-        use_gating: 关闭时仅将共享特征送入动作头，可加载原无门控权重。
+        use_gating: 关闭时仅将共享特征送入动作头。
+        use_layer_norm: 分别归一化本地和共享特征，加载旧模型时关闭。
     """
 
     def __init__(
@@ -116,6 +117,7 @@ class StructuredCentralizedActor(nn.Module):
         global_hidden_dim: int = 128,
         hidden_dim: int = 128,
         use_gating: bool = True,
+        use_layer_norm: bool = True,
     ) -> None:
         super().__init__()
         self.obs_dims = tuple(int(dim) for dim in obs_dims)
@@ -131,6 +133,15 @@ class StructuredCentralizedActor(nn.Module):
         self.head = nn.ModuleList(
             nn.GRU(obs_dim, hidden_dim, batch_first=True)
             for obs_dim in self.obs_dims
+        )
+        self.local_norms = nn.ModuleList(
+            nn.LayerNorm(hidden_dim) if use_layer_norm else nn.Identity()
+            for _ in self.obs_dims
+        )
+        # 共享分支固定尺度，避免可学习的缩放再次放大门控输入。
+        self.shared_norm = (
+            nn.LayerNorm(global_hidden_dim, elementwise_affine=False)
+            if use_layer_norm else nn.Identity()
         )
         self.backbone = nn.Sequential(
             nn.Linear(hidden_dim, local_hidden_dim),
@@ -155,7 +166,7 @@ class StructuredCentralizedActor(nn.Module):
 
     def local_parameters(self, agent_index: int) -> list[nn.Parameter]:
         """返回指定园区由本地 Critic 优化的参数，不包含共享主干。"""
-        modules = [self.head[agent_index], self.action_heads[agent_index]]
+        modules = [self.head[agent_index], self.local_norms[agent_index], self.action_heads[agent_index]]
         if self.fusions:
             modules.append(self.fusions[agent_index])
         return [parameter for module in modules for parameter in module.parameters()]
@@ -181,8 +192,8 @@ class StructuredCentralizedActor(nn.Module):
         # 回放池中的批次样本相互独立，不能让 GRU 沿批次维传递隐藏状态。
         sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
         _, hidden = self.head[agent_index](sequence)
-        local = hidden[-1]
-        features = self.backbone(local)
+        local = self.local_norms[agent_index](hidden[-1])
+        features = self.shared_norm(self.backbone(local))
         if self.fusions:
             features = self.fusions[agent_index](local, features)
         actions = self.action_heads[agent_index](features) * self.max_action
