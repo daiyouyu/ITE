@@ -92,9 +92,9 @@ class GatedResidualFusion(nn.Module):
 
 class StructuredCentralizedActor(nn.Module):
     """
-    使用园区独立门控融合 GRU 和共享主干特征，再由园区专属动作头生成动作。
+    使用门控融合 GRU 和共享主干特征，再由园区专属动作头生成动作。
 
-    各园区观测必须具有相同维度及字段语义。启用全局上下文时，
+    各园区独立 GRU 将不同维度的观测映射到统一的特征空间。启用全局上下文时，
     通过 joint_actions 对齐各园区同一时刻的观测并聚合共享特征。
 
     Args:
@@ -107,6 +107,7 @@ class StructuredCentralizedActor(nn.Module):
         use_gating: 关闭时仅将共享特征送入动作头。
         use_layer_norm: 分别归一化本地和共享特征，加载旧模型时关闭。
         global_context: 使用所有园区共享特征的均值，旧模型默认关闭。
+        shared_policy: 所有园区共用一套输入归一化和门控，仅 GRU 和动作头独立。
     """
 
     def __init__(
@@ -120,6 +121,7 @@ class StructuredCentralizedActor(nn.Module):
         use_gating: bool = True,
         use_layer_norm: bool = True,
         global_context: bool = False,
+        shared_policy: bool = False,
     ) -> None:
         super().__init__()
         self.obs_dims = tuple(int(dim) for dim in obs_dims)
@@ -128,9 +130,9 @@ class StructuredCentralizedActor(nn.Module):
             raise ValueError("obs_dims 和 action_dims 必须非空且长度一致")
         if any(dim <= 0 for dim in self.obs_dims + self.action_dims):
             raise ValueError("观测维度和动作维度必须均大于 0")
-        if len(set(self.obs_dims)) != 1:
-            raise ValueError("共享主干要求各园区观测维度一致，且字段语义对齐")
-
+        self.shared_policy = shared_policy
+        branches = 1 if shared_policy else len(self.obs_dims)
+        self.last_gates: list[torch.Tensor | None] = [None] * len(self.obs_dims)
         self.max_action = float(max_action)
         self.global_context = global_context
         self.head = nn.ModuleList(
@@ -139,7 +141,7 @@ class StructuredCentralizedActor(nn.Module):
         )
         self.local_norms = nn.ModuleList(
             nn.LayerNorm(hidden_dim) if use_layer_norm else nn.Identity()
-            for _ in self.obs_dims
+            for _ in range(branches)
         )
         # 共享分支固定尺度，避免可学习的缩放再次放大门控输入。
         self.shared_norm = (
@@ -164,11 +166,13 @@ class StructuredCentralizedActor(nn.Module):
         self.fusions = nn.ModuleList()
         if use_gating:
             self.fusions.extend(
-                GatedResidualFusion(hidden_dim, global_hidden_dim) for _ in self.obs_dims
+                GatedResidualFusion(hidden_dim, global_hidden_dim) for _ in range(branches)
             )
 
     def local_parameters(self, agent_index: int) -> list[nn.Parameter]:
         """返回指定园区由本地 Critic 优化的参数，不包含共享主干。"""
+        if self.shared_policy:
+            return [*self.head[agent_index].parameters(), *self.action_heads[agent_index].parameters()]
         modules = [self.head[agent_index], self.local_norms[agent_index], self.action_heads[agent_index]]
         if self.fusions:
             modules.append(self.fusions[agent_index])
@@ -195,13 +199,16 @@ class StructuredCentralizedActor(nn.Module):
         # 回放池中的批次样本相互独立，不能让 GRU 沿批次维传递隐藏状态。
         sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
         _, hidden = self.head[agent_index](sequence)
-        local = self.local_norms[agent_index](hidden[-1])
+        local = self.local_norms[0 if self.shared_policy else agent_index](hidden[-1])
         return local, self.shared_norm(self.backbone(local))
 
     def _decode(self, local: torch.Tensor, features: torch.Tensor, agent_index: int) -> torch.Tensor:
-        """用本园区门控融合本地和上下文特征，返回批量动作。"""
+        """按园区计算门值，共用参数时也分别记录各园区的在线门值。"""
         if self.fusions:
-            features = self.fusions[agent_index](local, features)
+            fusion = self.fusions[0 if self.shared_policy else agent_index]
+            features = fusion(local, features)
+            if not torch.is_grad_enabled() and local.size(0) == 1:
+                self.last_gates[agent_index] = fusion.last_gate
         return self.action_heads[agent_index](features) * self.max_action
 
     def forward(self, obs: torch.Tensor, agent_index: int) -> torch.Tensor:

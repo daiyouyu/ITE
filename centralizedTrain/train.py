@@ -55,18 +55,27 @@ def parse_args() -> argparse.Namespace:
                         help="默认归一化两路特征，--no-layer-norm 关闭归一化")
     parser.add_argument("--global-context", action=argparse.BooleanOptionalAction, default=True,
                         help="CentralizedActor 默认使用跨园区平均特征，--no-global-context 恢复本地特征")
-    parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction, default=True,
-                        help="默认按园区投影冲突的门控梯度，--no-gate-projection 恢复直接加权")
-    parser.add_argument("--gate-global-weight", type=float, default=0.3,
+    parser.add_argument("--shared-policy", action=argparse.BooleanOptionalAction, default=True,
+                        help="默认共享归一化与门控并只用全局 Q，--no-shared-policy 恢复旧版分层优化")
+    parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction,
+                        help="仅旧版使用，默认按园区投影冲突的门控梯度")
+    parser.add_argument("--gate-global-weight", type=float,
                         help="门控全局 Q 权重，范围 [0, 1]，设为 0 恢复纯本地门控")
     parser.add_argument("--batch-size", type=int, default=default_presets().algo_kwargs["batch_size"])
     parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
     args = parser.parse_args()
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if args.shared_policy and (args.gate_projection is not None or args.gate_global_weight is not None):
+        parser.error("门控梯度投影和混合权重仅适用于 --no-shared-policy")
+    if args.gate_global_weight is None:
+        args.gate_global_weight = 0.3
+    if args.gate_projection is None:
+        args.gate_projection = True
     if not 0 <= args.gate_global_weight <= 1:
         parser.error("--gate-global-weight 必须在 [0, 1] 内")
-    if not args.gating:
+    if not args.gating or args.shared_policy:
         args.gate_global_weight = 0.0
+        args.gate_projection = False
     if min(args.epochs, args.train_days, args.sequence_length, args.batch_size) < 1:
         parser.error("轮数、天数、序列长度和批量大小都必须为正数")
     if not 0 <= args.seed < 2**32:
@@ -97,7 +106,8 @@ def train_one(
                            action_dims=action_dims, use_gating=args.gating,
                            use_layer_norm=args.layer_norm,
                            gate_global_weight=args.gate_global_weight,
-                           gate_projection=args.gate_projection, global_context=args.global_context, **params)
+                           gate_projection=args.gate_projection, global_context=args.global_context,
+                           shared_policy=args.shared_policy, **params)
         splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
@@ -134,7 +144,7 @@ def train_one(
                 actions = np.split(shared.select_action(window, noise_scale=noise), splits)
                 if args.gating:
                     # 只统计实际调用策略的时刻，随机预热没有对应的门值。
-                    gate_steps.append(torch.stack([fusion.last_gate for fusion in shared.actor.fusions]))
+                    gate_steps.append(torch.stack(shared.actor.last_gates))
             elif algorithm == "MADDPG":
                 actions = multi.select_actions(obs, noise_scale=noise)
             else:

@@ -69,9 +69,10 @@ class DDPGAgent:
         gate_global_weight: float = 0.3,
         gate_projection: bool = True,
         global_context: bool = False,
+        shared_policy: bool = False,
     ):
         """
-        初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
+        初始化共享主干和多动作头，支持纯全局优化及旧版分层优化。
 
         ``obs_dims`` 和 ``action_dims`` 描述各园区在联合向量中的切分方式。
         未提供时退化为单分支结构，以兼容原有的直接实例化调用。
@@ -80,11 +81,13 @@ class DDPGAgent:
         gate_global_weight 为门控梯度中的全局权重，取值 [0, 1]，0 恢复纯本地更新。
         gate_projection 控制是否逐园区消除门控全局梯度中与本地梯度冲突的分量。
         global_context 开启后在线和目标策略均使用跨园区均值，推理须提供联合观测。
+        shared_policy 开启时共享归一化和门控，仅用全局 Q 联合优化全部 Actor 参数。
         """
         if not 0 <= gate_global_weight <= 1:
             raise ValueError("gate_global_weight 必须在 [0, 1] 内")
-        self.gate_global_weight = gate_global_weight if use_gating else 0.0
-        self.gate_projection = gate_projection
+        self.shared_policy = shared_policy
+        self.gate_global_weight = gate_global_weight if use_gating and not shared_policy else 0.0
+        self.gate_projection = gate_projection and not shared_policy
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         resolved_obs_dims = [state_dim] if obs_dims is None else list(obs_dims)
         resolved_action_dims = [action_dim] if action_dims is None else list(action_dims)
@@ -105,6 +108,7 @@ class DDPGAgent:
             use_gating=use_gating,
             use_layer_norm=use_layer_norm,
             global_context=global_context,
+            shared_policy=shared_policy,
         ).to(self.device)
         self.actor_target = StructuredCentralizedActor(
             resolved_obs_dims,
@@ -113,13 +117,17 @@ class DDPGAgent:
             use_gating=use_gating,
             use_layer_norm=use_layer_norm,
             global_context=global_context,
+            shared_policy=shared_policy,
         ).to(self.device)
         self.actor_target.load_state_dict(self.actor.state_dict())
-        self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
-        self.head_optimizers = [
-            optim.Adam(self.actor.local_parameters(i), lr=lr_actor)
-            for i in range(len(resolved_obs_dims))
-        ]
+        if shared_policy:
+            self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=lr_actor)
+        else:
+            self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
+            self.head_optimizers = [
+                optim.Adam(self.actor.local_parameters(i), lr=lr_actor)
+                for i in range(len(resolved_obs_dims))
+            ]
 
         self.n_agents = len(resolved_obs_dims)
         self.obs_dims = tuple(resolved_obs_dims)
@@ -128,13 +136,15 @@ class DDPGAgent:
         self.global_critic_target = Critic(state_dim, action_dim).to(self.device)
         self.global_critic_target.load_state_dict(self.global_critic.state_dict())
         self.global_critic_optimizer = optim.Adam(self.global_critic.parameters(), lr=lr_critic)
+        # 纯全局模式保留空容器以复用目标更新流程，不创建局部网络或优化器。
+        local_dims = [] if shared_policy else list(zip(self.obs_dims, self.action_dims))
         self.critics = nn.ModuleList(
             Critic(obs_dim, local_action_dim)
-            for obs_dim, local_action_dim in zip(self.obs_dims, self.action_dims)
+            for obs_dim, local_action_dim in local_dims
         ).to(self.device)
         self.critic_targets = nn.ModuleList(
             Critic(obs_dim, local_action_dim)
-            for obs_dim, local_action_dim in zip(self.obs_dims, self.action_dims)
+            for obs_dim, local_action_dim in local_dims
         ).to(self.device)
         self.critic_targets.load_state_dict(self.critics.state_dict())
         self.critic_optimizers = [
@@ -190,7 +200,7 @@ class DDPGAgent:
         return np.clip(a, -self.max_action, self.max_action).astype(np.float32)
 
     def train(self) -> None:
-        """拟合两类 Critic，再分别更新共享主干和各头部；样本不足时跳过。"""
+        """拟合已启用的 Critic，再联合或分层更新 Actor；样本不足时跳过。"""
         if self.replay_buffer.size() < self.batch_size:
             return
 
@@ -234,8 +244,11 @@ class DDPGAgent:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
 
-        self._update_backbone(states)
-        self._update_heads(states)
+        if self.shared_policy:
+            self._update_joint_actor(states)
+        else:
+            self._update_backbone(states)
+            self._update_heads(states)
 
         # 软更新
         with torch.no_grad():
@@ -245,6 +258,20 @@ class DDPGAgent:
                 tp.data.mul_(1 - self.tau).add_(self.tau * p.data)
             for tp, p in zip(self.actor_target.parameters(), self.actor.parameters()):
                 tp.data.mul_(1 - self.tau).add_(self.tau * p.data)
+
+    def _update_joint_actor(self, states: torch.Tensor) -> None:
+        """用联合观测批次最大化全局 Q，允许梯度通过上下文回到所有园区的 GRU。"""
+        self.actor_optimizer.zero_grad(set_to_none=True)
+        self.global_critic.requires_grad_(False)
+        try:
+            actions = self._joint_actions(states, self.actor)
+            loss = -self.global_critic(_last_frame(states), actions).mean()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+            self.actor_optimizer.step()
+        finally:
+            self.global_critic.requires_grad_(True)
+            self.actor_optimizer.zero_grad(set_to_none=True)
 
     def _update_backbone(self, states: torch.Tensor) -> None:
         """中心 Q 更新共享主干；states 为联合观测，头部及 Critic 参数保持固定。"""
@@ -344,11 +371,13 @@ class DDPGAgent:
         save_dir = Path(directory)
         save_dir.mkdir(parents=True, exist_ok=True)
         torch.save(self.actor.state_dict(), save_dir / "actor.pth")
-        torch.save(self.critics.state_dict(), save_dir / "critics.pth")
+        if not self.shared_policy:
+            torch.save(self.critics.state_dict(), save_dir / "critics.pth")
         torch.save(self.global_critic.state_dict(), save_dir / "global_critic.pth")
         # 两种上下文模式的权重形状完全相同，仅凭 state_dict 无法判断推理路径。
         (save_dir / "actor_config.json").write_text(
-            json.dumps({"global_context": self.actor.global_context}), encoding="utf-8"
+            json.dumps({"global_context": self.actor.global_context, "shared_policy": self.shared_policy}),
+            encoding="utf-8"
         )
 
     def load(self, directory: str = "./model_pth/ddpg") -> None:
@@ -359,13 +388,16 @@ class DDPGAgent:
         config_path = save_dir / "actor_config.json"
         # 未保存模式的历史实验均使用本地特征。
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        if config.get("shared_policy", False) != self.shared_policy:
+            raise ValueError("模型结构不匹配，请按 actor_config.json 的 shared_policy 初始化 DDPGAgent")
         self.actor.global_context = self.actor_target.global_context = config.get("global_context", False)
         self.actor.load_state_dict(
             torch.load(save_dir / "actor.pth", map_location=self.device, weights_only=True)
         )
-        self.critics.load_state_dict(
-            torch.load(save_dir / "critics.pth", map_location=self.device, weights_only=True)
-        )
+        if not self.shared_policy:
+            self.critics.load_state_dict(
+                torch.load(save_dir / "critics.pth", map_location=self.device, weights_only=True)
+            )
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.critic_targets.load_state_dict(self.critics.state_dict())
         self.global_critic.load_state_dict(
