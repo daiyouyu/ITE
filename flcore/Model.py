@@ -94,8 +94,8 @@ class StructuredCentralizedActor(nn.Module):
     """
     使用园区独立门控融合 GRU 和共享主干特征，再由园区专属动作头生成动作。
 
-    各园区观测必须具有相同维度及字段语义；主干只有一份参数，
-    每次调用仅处理指定园区的观测，不融合其他园区的信息。
+    各园区观测必须具有相同维度及字段语义。启用全局上下文时，
+    通过 joint_actions 对齐各园区同一时刻的观测并聚合共享特征。
 
     Args:
         obs_dims: 按固定园区顺序排列的观测维度。
@@ -106,6 +106,7 @@ class StructuredCentralizedActor(nn.Module):
         hidden_dim: 各园区 GRU 的隐藏状态维度。
         use_gating: 关闭时仅将共享特征送入动作头。
         use_layer_norm: 分别归一化本地和共享特征，加载旧模型时关闭。
+        global_context: 使用所有园区共享特征的均值，旧模型默认关闭。
     """
 
     def __init__(
@@ -118,6 +119,7 @@ class StructuredCentralizedActor(nn.Module):
         hidden_dim: int = 128,
         use_gating: bool = True,
         use_layer_norm: bool = True,
+        global_context: bool = False,
     ) -> None:
         super().__init__()
         self.obs_dims = tuple(int(dim) for dim in obs_dims)
@@ -130,6 +132,7 @@ class StructuredCentralizedActor(nn.Module):
             raise ValueError("共享主干要求各园区观测维度一致，且字段语义对齐")
 
         self.max_action = float(max_action)
+        self.global_context = global_context
         self.head = nn.ModuleList(
             nn.GRU(obs_dim, hidden_dim, batch_first=True)
             for obs_dim in self.obs_dims
@@ -171,12 +174,12 @@ class StructuredCentralizedActor(nn.Module):
             modules.append(self.fusions[agent_index])
         return [parameter for module in modules for parameter in module.parameters()]
 
-    def forward(self, obs: torch.Tensor, agent_index: int) -> torch.Tensor:
+    def _encode(self, obs: torch.Tensor, agent_index: int) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        根据本地观测和园区索引生成该园区动作。
+        根据本地观测和园区索引返回本地特征及对应的共享主干特征。
 
         obs 支持单条 [D]、单步批次 [B, D] 和序列批次 [B, T, D]。
-        每条序列只输出最后一步的动作，单条输入返回一维动作。
+        每条序列只使用最后一步的隐藏状态，单条输入保留批次维。
         园区索引越界或观测维度不匹配时抛出 ValueError。
         """
         if not 0 <= agent_index < len(self.obs_dims):
@@ -193,11 +196,42 @@ class StructuredCentralizedActor(nn.Module):
         sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
         _, hidden = self.head[agent_index](sequence)
         local = self.local_norms[agent_index](hidden[-1])
-        features = self.shared_norm(self.backbone(local))
+        return local, self.shared_norm(self.backbone(local))
+
+    def _decode(self, local: torch.Tensor, features: torch.Tensor, agent_index: int) -> torch.Tensor:
+        """用本园区门控融合本地和上下文特征，返回批量动作。"""
         if self.fusions:
             features = self.fusions[agent_index](local, features)
-        actions = self.action_heads[agent_index](features) * self.max_action
+        return self.action_heads[agent_index](features) * self.max_action
+
+    def forward(self, obs: torch.Tensor, agent_index: int) -> torch.Tensor:
+        """用单园区观测生成动作，多园区全局上下文模式须改用 joint_actions。"""
+        if self.global_context and len(self.obs_dims) > 1:
+            raise ValueError("全局上下文需要所有园区同一时刻的观测，请调用 joint_actions 或 DDPGAgent.select_action")
+        actions = self._decode(*self._encode(obs, agent_index), agent_index)
         return actions.squeeze(0) if obs.ndim == 1 else actions
+
+    def joint_actions(self, states: torch.Tensor, *, isolate_local: bool = False) -> list[torch.Tensor]:
+        """按固定园区顺序从联合输入 [S]、[B,S] 或 [B,T,S] 生成各园区动作。
+
+        全局更新时允许所有园区的动作对共享主干求导。本地更新设置 isolate_local，
+        仅保留各园区对自身编码的梯度，不改变前向使用的均值。
+        """
+        observations = torch.split(states, self.obs_dims, dim=-1)
+        if not self.global_context:
+            return [self(obs, i) for i, obs in enumerate(observations)]
+
+        encoded = [self._encode(obs, i) for i, obs in enumerate(observations)]
+        context = torch.stack([shared for _, shared in encoded], dim=0).mean(dim=0)
+        actions = []
+        for i, (local, shared) in enumerate(encoded):
+            features = context
+            if isolate_local:
+                # 其他园区视为常量，当前园区对均值的导数仍为 1/N。
+                features = context.detach() + (shared - shared.detach()) / len(encoded)
+            action = self._decode(local, features, i)
+            actions.append(action.squeeze(0) if states.ndim == 1 else action)
+        return actions
 
 class Critic(nn.Module):
     """Centralized critic: input = concat(all_obs, all_actions)"""

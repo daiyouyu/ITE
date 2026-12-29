@@ -1,4 +1,5 @@
 
+import json
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -67,6 +68,7 @@ class DDPGAgent:
         use_layer_norm: bool = True,
         gate_global_weight: float = 0.3,
         gate_projection: bool = True,
+        global_context: bool = False,
     ):
         """
         初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
@@ -77,6 +79,7 @@ class DDPGAgent:
         use_layer_norm 控制两路特征归一化，加载旧权重时设为 False。
         gate_global_weight 为门控梯度中的全局权重，取值 [0, 1]，0 恢复纯本地更新。
         gate_projection 控制是否逐园区消除门控全局梯度中与本地梯度冲突的分量。
+        global_context 开启后在线和目标策略均使用跨园区均值，推理须提供联合观测。
         """
         if not 0 <= gate_global_weight <= 1:
             raise ValueError("gate_global_weight 必须在 [0, 1] 内")
@@ -101,6 +104,7 @@ class DDPGAgent:
             max_action=max_action,
             use_gating=use_gating,
             use_layer_norm=use_layer_norm,
+            global_context=global_context,
         ).to(self.device)
         self.actor_target = StructuredCentralizedActor(
             resolved_obs_dims,
@@ -108,6 +112,7 @@ class DDPGAgent:
             max_action=max_action,
             use_gating=use_gating,
             use_layer_norm=use_layer_norm,
+            global_context=global_context,
         ).to(self.device)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.backbone_optimizer = optim.Adam(self.actor.backbone.parameters(), lr=lr_actor)
@@ -146,11 +151,8 @@ class DDPGAgent:
     def _joint_actions(
         self, states: torch.Tensor, actor: StructuredCentralizedActor,
     ) -> torch.Tensor:
-        """分别调用局部策略，仅为 Critic 和旧环境接口拼接动作；states 为联合观测。"""
-        return torch.cat([
-            actor(obs, i)
-            for i, obs in enumerate(torch.split(states, self.obs_dims, dim=-1))
-        ], dim=-1)
+        """由在线或目标策略处理联合观测，按固定园区顺序拼接动作。"""
+        return torch.cat(actor.joint_actions(states), dim=-1)
 
     @torch.no_grad()
     def select_local_action(
@@ -175,7 +177,7 @@ class DDPGAgent:
         noise_scale: float | None = None,
     ) -> np.ndarray:
         """
-        兼容旧调用：拆分完整状态，分别生成本地动作后拼接返回。
+        接收所有园区的联合单帧或历史窗口，按策略配置聚合上下文并返回联合动作。
 
         ``noise_scale`` 未指定时使用默认探索噪声；为 0 时输出确定性动作。
         """
@@ -274,7 +276,7 @@ class DDPGAgent:
         权重为零时跳过全局求导。这里只写入梯度，不执行参数更新。
         """
         local_obs = torch.split(states, self.obs_dims, dim=-1)
-        actions = [self.actor(obs, i) for i, obs in enumerate(local_obs)]
+        actions = self.actor.joint_actions(states, isolate_local=True)
         weight = self.gate_global_weight
         if weight:
             # 每个门控只影响本园区动作，一次联合求导即可取得各自的偏导。
@@ -344,12 +346,20 @@ class DDPGAgent:
         torch.save(self.actor.state_dict(), save_dir / "actor.pth")
         torch.save(self.critics.state_dict(), save_dir / "critics.pth")
         torch.save(self.global_critic.state_dict(), save_dir / "global_critic.pth")
+        # 两种上下文模式的权重形状完全相同，仅凭 state_dict 无法判断推理路径。
+        (save_dir / "actor_config.json").write_text(
+            json.dumps({"global_context": self.actor.global_context}), encoding="utf-8"
+        )
 
     def load(self, directory: str = "./model_pth/ddpg") -> None:
         """加载相同园区配置的新结构权重并同步目标网络；旧架构须重新训练。"""
         save_dir = Path(directory)
         if not (save_dir / "global_critic.pth").is_file():
             raise FileNotFoundError("缺少 global_critic.pth，旧 DDPG 架构权重不兼容，请重新训练")
+        config_path = save_dir / "actor_config.json"
+        # 未保存模式的历史实验均使用本地特征。
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        self.actor.global_context = self.actor_target.global_context = config.get("global_context", False)
         self.actor.load_state_dict(
             torch.load(save_dir / "actor.pth", map_location=self.device, weights_only=True)
         )

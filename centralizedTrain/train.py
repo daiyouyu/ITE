@@ -53,6 +53,8 @@ def parse_args() -> argparse.Namespace:
                         help="CentralizedActor 默认使用自适应残差门控")
     parser.add_argument("--layer-norm", action=argparse.BooleanOptionalAction, default=True,
                         help="默认归一化两路特征，--no-layer-norm 关闭归一化")
+    parser.add_argument("--global-context", action=argparse.BooleanOptionalAction, default=True,
+                        help="CentralizedActor 默认使用跨园区平均特征，--no-global-context 恢复本地特征")
     parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction, default=True,
                         help="默认按园区投影冲突的门控梯度，--no-gate-projection 恢复直接加权")
     parser.add_argument("--gate-global-weight", type=float, default=0.3,
@@ -95,7 +97,7 @@ def train_one(
                            action_dims=action_dims, use_gating=args.gating,
                            use_layer_norm=args.layer_norm,
                            gate_global_weight=args.gate_global_weight,
-                           gate_projection=args.gate_projection, **params)
+                           gate_projection=args.gate_projection, global_context=args.global_context, **params)
         splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
