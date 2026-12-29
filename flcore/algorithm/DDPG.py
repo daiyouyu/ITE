@@ -11,6 +11,21 @@ from pathlib import Path
 from flcore.Model import Critic, StructuredCentralizedActor
 
 
+def _project_gate_gradients(
+    local_grads: list[torch.Tensor], global_grads: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """按单个园区整组门控参数投影全局梯度，输入为同序的非空梯度列表。
+
+    权重和偏置共用一个投影系数。仅去除与本地梯度冲突的分量，
+    本地梯度为零时保留全局梯度，不修改传入的梯度。
+    """
+    dot = sum((local * shared).sum() for local, shared in zip(local_grads, global_grads))
+    norm_sq = sum(local.square().sum() for local in local_grads)
+    # 在设备上截取负内积，避免每个园区都同步读取 GPU 标量。
+    coefficient = dot.clamp_max(0) / (norm_sq + 1e-12)
+    return [shared - coefficient * local for local, shared in zip(local_grads, global_grads)]
+
+
 def _last_frame(states: torch.Tensor) -> torch.Tensor:
     """为单步 Critic 取序列末帧，兼容原来的二维单步批次。"""
     return states[:, -1] if states.ndim == 3 else states
@@ -51,6 +66,7 @@ class DDPGAgent:
         use_gating: bool = True,
         use_layer_norm: bool = True,
         gate_global_weight: float = 0.3,
+        gate_projection: bool = True,
     ):
         """
         初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
@@ -60,10 +76,12 @@ class DDPGAgent:
         use_gating 控制在线和目标策略是否同时使用本地残差门控。
         use_layer_norm 控制两路特征归一化，加载旧权重时设为 False。
         gate_global_weight 为门控梯度中的全局权重，取值 [0, 1]，0 恢复纯本地更新。
+        gate_projection 控制是否逐园区消除门控全局梯度中与本地梯度冲突的分量。
         """
         if not 0 <= gate_global_weight <= 1:
             raise ValueError("gate_global_weight 必须在 [0, 1] 内")
         self.gate_global_weight = gate_global_weight if use_gating else 0.0
+        self.gate_projection = gate_projection
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         resolved_obs_dims = [state_dim] if obs_dims is None else list(obs_dims)
         resolved_action_dims = [action_dim] if action_dims is None else list(action_dims)
@@ -261,7 +279,8 @@ class DDPGAgent:
         if weight:
             # 每个门控只影响本园区动作，一次联合求导即可取得各自的偏导。
             # 限定求导参数，避免全局 Q 梯度进入 GRU、LayerNorm 和动作头。
-            gates = [p for fusion in self.actor.fusions for p in fusion.gate.parameters()]
+            gate_groups = [list(fusion.gate.parameters()) for fusion in self.actor.fusions]
+            gates = [p for group in gate_groups for p in group]
             global_loss = -self.global_critic(_last_frame(states), torch.cat(actions, dim=-1)).mean()
             global_grads = torch.autograd.grad(global_loss / self.n_agents, gates, retain_graph=True)
 
@@ -272,8 +291,15 @@ class DDPGAgent:
         )
         local_loss.backward()
         if weight:
-            for param, global_grad in zip(gates, global_grads):
-                param.grad.lerp_(global_grad, weight)
+            # 各园区独立处理，防止某个园区的正内积抵消其他园区的梯度冲突。
+            by_param = dict(zip(gates, global_grads))
+            for group in gate_groups:
+                local = [p.grad for p in group]
+                shared = [by_param[p] for p in group]
+                if self.gate_projection:
+                    shared = _project_gate_gradients(local, shared)
+                for local_grad, global_grad in zip(local, shared):
+                    local_grad.lerp_(global_grad, weight)
 
     def _update_heads(self, states: torch.Tensor) -> None:
         """固定主干，按园区裁剪并更新本地参数，每个门控只执行一次 Adam 更新。"""
