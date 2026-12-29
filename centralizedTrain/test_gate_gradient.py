@@ -4,18 +4,34 @@ import unittest
 
 import torch
 
-from flcore.algorithm.DDPG import DDPGAgent
+from flcore.algorithm.DDPG import DDPGAgent, _project_gate_gradients
 
 
 class GateGradientTest(unittest.TestCase):
+    def test_projection(self) -> None:
+        """验证跨参数投影保留正交分量，兼容同向、反向及本地梯度为零。"""
+        for local, shared, expected in [
+            ([1., 1.], [-3., 1.], [-2., 2.]),
+            ([1., 1.], [-1., 3.], [-1., 3.]),
+            ([1., 1.], [-1., -1.], [0., 0.]),
+            ([0., 0.], [-1., 2.], [-1., 2.]),
+        ]:
+            result = _project_gate_gradients(
+                list(torch.tensor(local).chunk(2)), list(torch.tensor(shared).chunk(2))
+            )
+            torch.testing.assert_close(torch.cat(result), torch.tensor(expected))
+
     def test_gradient_routing(self) -> None:
         """逐园区独立求导作为参照，覆盖混合权重、两个端点及无门控分支。"""
         torch.manual_seed(7)
         states = torch.randn(5, 8, 18)
-        for enabled, weight in [(True, 0.3), (True, 0.0), (True, 1.0), (False, 0.3)]:
-            with self.subTest(enabled=enabled, weight=weight):
+        for enabled, weight, project in [
+            (True, 0.3, True), (True, 0.3, False), (True, 0.0, True),
+            (True, 1.0, True), (False, 0.3, True),
+        ]:
+            with self.subTest(enabled=enabled, weight=weight, project=project):
                 agent = DDPGAgent(18, 5, obs_dims=[9, 9], action_dims=[2, 3], device="cpu",
-                                  use_gating=enabled, gate_global_weight=weight)
+                                  use_gating=enabled, gate_global_weight=weight, gate_projection=project)
                 actor = agent.actor
                 actor.backbone.requires_grad_(False)
                 agent.critics.requires_grad_(False)
@@ -34,6 +50,14 @@ class GateGradientTest(unittest.TestCase):
                         joint = torch.cat([a if j == i else a.detach() for j, a in enumerate(actions)], -1)
                         central = -agent.global_critic(states[:, -1], joint).mean() / 2
                         gates = list(actor.fusions[i].gate.parameters())
+                        if project:
+                            # 独立拼成整条向量，按投影等价的局部损失系数计算参照梯度。
+                            left = torch.cat([expected[p].flatten() for p in gates])
+                            right = torch.cat([g.flatten() for g in torch.autograd.grad(
+                                central, gates, retain_graph=True
+                            )])
+                            if left.dot(right) < 0:
+                                central = central - left.dot(right) / (left.dot(left) + 1e-12) * local
                         mixed = (1 - weight) * local + weight * central
                         expected.update(zip(gates, torch.autograd.grad(mixed, gates)))
                     for param, grad in expected.items():
