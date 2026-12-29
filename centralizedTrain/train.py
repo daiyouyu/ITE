@@ -50,11 +50,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sequence-length", "--seq-len", type=int, default=8,
                         help="两个 GRU 模型共用的历史步数")
     parser.add_argument("--gating", action=argparse.BooleanOptionalAction, default=True,
-                        help="CentralizedActor 默认使用自适应残差门控，--no-gating 运行原结构")
+                        help="CentralizedActor 默认使用自适应残差门控")
+    parser.add_argument("--layer-norm", action=argparse.BooleanOptionalAction, default=True,
+                        help="默认归一化两路特征，--no-layer-norm 关闭归一化")
+    parser.add_argument("--gate-global-weight", type=float, default=0.3,
+                        help="门控全局 Q 权重，范围 [0, 1]，设为 0 恢复纯本地门控")
     parser.add_argument("--batch-size", type=int, default=default_presets().algo_kwargs["batch_size"])
     parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
     args = parser.parse_args()
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if not 0 <= args.gate_global_weight <= 1:
+        parser.error("--gate-global-weight 必须在 [0, 1] 内")
+    if not args.gating:
+        args.gate_global_weight = 0.0
     if min(args.epochs, args.train_days, args.sequence_length, args.batch_size) < 1:
         parser.error("轮数、天数、序列长度和批量大小都必须为正数")
     if not 0 <= args.seed < 2**32:
@@ -82,7 +90,9 @@ def train_one(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if algorithm == "CentralizedActor":
         shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
-                           action_dims=action_dims, use_gating=args.gating, **params)
+                           action_dims=action_dims, use_gating=args.gating,
+                           use_layer_norm=args.layer_norm,
+                           gate_global_weight=args.gate_global_weight, **params)
         splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。

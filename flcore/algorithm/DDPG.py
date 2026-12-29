@@ -50,6 +50,7 @@ class DDPGAgent:
         action_dims: list[int] | None = None,
         use_gating: bool = True,
         use_layer_norm: bool = True,
+        gate_global_weight: float = 0.3,
     ):
         """
         初始化共享主干、多动作头及全局/园区两类 Critic 的 DDPG。
@@ -58,7 +59,11 @@ class DDPGAgent:
         未提供时退化为单分支结构，以兼容原有的直接实例化调用。
         use_gating 控制在线和目标策略是否同时使用本地残差门控。
         use_layer_norm 控制两路特征归一化，加载旧权重时设为 False。
+        gate_global_weight 为门控梯度中的全局权重，取值 [0, 1]，0 恢复纯本地更新。
         """
+        if not 0 <= gate_global_weight <= 1:
+            raise ValueError("gate_global_weight 必须在 [0, 1] 内")
+        self.gate_global_weight = gate_global_weight if use_gating else 0.0
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         resolved_obs_dims = [state_dim] if obs_dims is None else list(obs_dims)
         resolved_action_dims = [action_dim] if action_dims is None else list(action_dims)
@@ -244,23 +249,47 @@ class DDPGAgent:
             self.global_critic.requires_grad_(True)
             self.backbone_optimizer.zero_grad(set_to_none=True)
 
-    def _update_heads(self, states: torch.Tensor) -> None:
-        """使用园区 Q 更新对应 GRU、门控和动作头，保持主干参数固定。"""
-        self.actor.zero_grad(set_to_none=True)
+    def _backward_local_policy(self, states: torch.Tensor) -> None:
+        """对联合观测批次计算本地策略梯度，仅门控混合全局和本地 Q。
+
+        调用前清空梯度并冻结主干和 Critic。所有园区使用同一次前向的动作，
+        权重为零时跳过全局求导。这里只写入梯度，不执行参数更新。
+        """
         local_obs = torch.split(states, self.obs_dims, dim=-1)
+        actions = [self.actor(obs, i) for i, obs in enumerate(local_obs)]
+        weight = self.gate_global_weight
+        if weight:
+            # 每个门控只影响本园区动作，一次联合求导即可取得各自的偏导。
+            # 限定求导参数，避免全局 Q 梯度进入 GRU、LayerNorm 和动作头。
+            gates = [p for fusion in self.actor.fusions for p in fusion.gate.parameters()]
+            global_loss = -self.global_critic(_last_frame(states), torch.cat(actions, dim=-1)).mean()
+            global_grads = torch.autograd.grad(global_loss / self.n_agents, gates, retain_graph=True)
+
+        # 各园区本地参数独立，损失求和保留每个园区原本的梯度尺度。
+        local_loss = sum(
+            -critic(_last_frame(obs), action).mean()
+            for critic, obs, action in zip(self.critics, local_obs, actions)
+        )
+        local_loss.backward()
+        if weight:
+            for param, global_grad in zip(gates, global_grads):
+                param.grad.lerp_(global_grad, weight)
+
+    def _update_heads(self, states: torch.Tensor) -> None:
+        """固定主干，按园区裁剪并更新本地参数，每个门控只执行一次 Adam 更新。"""
+        self.actor.zero_grad(set_to_none=True)
         # 仅冻结主干参数，保留经过主干回传到本地 GRU 的梯度。
         self.actor.backbone.requires_grad_(False)
         self.critics.requires_grad_(False)
+        self.global_critic.requires_grad_(False)
         try:
-            for i, (critic, optimizer) in enumerate(zip(self.critics, self.head_optimizers)):
-                local_action = self.actor(local_obs[i], i)
-                loss = -critic(_last_frame(local_obs[i]), local_action).mean()
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
+            self._backward_local_policy(states)
+            for optimizer in self.head_optimizers:
                 torch.nn.utils.clip_grad_norm_(optimizer.param_groups[0]["params"], 1.0)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
         finally:
+            self.global_critic.requires_grad_(True)
             self.critics.requires_grad_(True)
             self.actor.backbone.requires_grad_(True)
 
