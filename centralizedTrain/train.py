@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import torch
@@ -105,6 +106,13 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def format_duration(seconds: float) -> str:
+    """按时分秒显示耗时，超过一天时小时数继续累加。"""
+    minutes, seconds_left = divmod(round(seconds), 60)
+    hours, minutes_left = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes_left:02d}:{seconds_left:02d}"
+
+
 def train_one(
     algorithm: str, env: MultiBatteryCoordinator, presets: Presets,
     args: argparse.Namespace, directory: Path,
@@ -147,7 +155,12 @@ def train_one(
     gate_history: list[np.ndarray] = []
     steps = 0
     print(f"开始训练 {algorithm}，设备 {device}，输出目录 {directory}", flush=True)
+    started = monotonic()
+    durations: deque[float] = deque(maxlen=50)
     for episode in range(args.epochs):
+        episode_start = monotonic()
+        # 预热和回放池未满时没有完整的梯度更新，计入均值会明显低估剩余时间。
+        full_update = steps >= max(args.batch_size, presets.noise_warmup_steps)
         obs_dict, _ = env.reset()
         obs = list_by_agents(obs_dict, agents)
         if algorithm == "CentralizedActor":
@@ -205,8 +218,19 @@ def train_one(
         if algorithm == "CentralizedActor" and gate_steps:
             gate_episodes.append(episode + 1)
             gate_history.append(torch.stack(gate_steps).mean(dim=0).cpu().numpy())
-        print(f"{algorithm} {episode + 1}/{args.epochs} 日均总奖励 {rewards[:, episode].sum():.4f}",
-              flush=True)
+        now = monotonic()
+        if full_update:
+            durations.append(now - episode_start)
+        done_epochs = episode + 1
+        remaining = args.epochs - done_epochs
+        eta = "预热中"
+        if not remaining:
+            eta = "00:00:00"
+        elif durations:
+            eta = format_duration(remaining * sum(durations) / len(durations))
+        print(f"{algorithm} {done_epochs}/{args.epochs} ({done_epochs / args.epochs:.1%}) "
+              f"日均总奖励 {rewards[:, episode].sum():.4f} "
+              f"已用 {format_duration(now - started)} 预计剩余 {eta}", flush=True)
 
     models = directory / "models"
     if algorithm == "CentralizedActor":

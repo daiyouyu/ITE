@@ -8,6 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 
@@ -68,9 +69,27 @@ def run_one(name: str, args: argparse.Namespace, output: Path) -> tuple[np.ndarr
     env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), MKL_NUM_THREADS=str(args.threads),
                PYTHONIOENCODING="utf-8")
     print(f"{name} 开始，日志 {log}", flush=True)
-    with log.open("wb") as stream:
-        subprocess.run(command_for(name, args, output), cwd=ROOT, env=env, check=True,
-                       stdout=stream, stderr=subprocess.STDOUT)
+    command = command_for(name, args, output)
+    with log.open("w", encoding="utf-8", buffering=1) as stream, subprocess.Popen(
+        command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace",
+    ) as process:
+        last_report = None
+        estimating = False
+        for line in process.stdout:
+            stream.write(line)
+            if "预计剩余" not in line:
+                continue
+            # 日志保留每轮明细，终端立即显示首个有效估计，之后每组约每 10 秒刷新。
+            now = monotonic()
+            ready = "预热中" not in line
+            if (last_report is None or (ready and not estimating) or now - last_report >= 10
+                    or f" {args.epochs}/{args.epochs} " in line):
+                print(f"[{name}] {line.rstrip()}", flush=True)
+                last_report = now
+                estimating = ready
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
     folder = output / name / "CentralizedActor"
     with np.load(folder / "rewards.npz") as rewards, np.load(folder / "costs.npz") as costs:
         return rewards["rewards"], costs["costs"]
