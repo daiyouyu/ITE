@@ -48,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-date", default="2019-01-01", help="连续训练起始日期 YYYY-MM-DD")
     parser.add_argument("--train-days", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--threads", type=int, help="单个训练进程的 PyTorch CPU 线程数")
     parser.add_argument("--sequence-length", "--seq-len", type=int, default=8,
                         help="两个 GRU 模型共用的历史步数")
     parser.add_argument("--gating", action=argparse.BooleanOptionalAction, default=True,
@@ -62,6 +63,8 @@ def parse_args() -> argparse.Namespace:
                         help="CentralizedActor 纯全局模式默认映射储能动作，关闭可复现 V5")
     parser.add_argument("--rated-hydrogen-action", action="store_true",
                         help="氢储能按额定功率执行，开启映射时自动启用，适用于本次所有算法")
+    parser.add_argument("--eta-fc-e", type=float, default=0.75,
+                        help="园区4燃料电池发电效率，余热效率为 0.90 减去该值，原配置传 0.50")
     parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction,
                         help="仅旧版使用，默认按园区投影冲突的门控梯度")
     parser.add_argument("--gate-global-weight", type=float,
@@ -69,7 +72,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=default_presets().algo_kwargs["batch_size"])
     parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
     args = parser.parse_args()
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads 必须为正整数")
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if not 0 < args.eta_fc_e <= 0.80:
+        parser.error("--eta-fc-e 必须在 (0, 0.80] 内")
+    # 园区4电负荷高于热负荷，仅调整电热分配，保持燃料电池总效率不变。
+    args.eta_fc_heat = round(0.90 - args.eta_fc_e, 12)
     if args.storage_mapping is None:
         args.storage_mapping = args.shared_policy and "CentralizedActor" in args.algorithms
     if args.storage_mapping:
@@ -133,6 +142,7 @@ def train_one(
     directory.mkdir()
     save_action_config(directory, env)
     rewards = np.zeros((len(agents), args.epochs), dtype=np.float32)
+    costs = np.zeros_like(rewards, dtype=np.float64)
     gate_episodes: list[int] = []
     gate_history: list[np.ndarray] = []
     steps = 0
@@ -162,7 +172,9 @@ def train_one(
             else:
                 actions = [model.act(history, noise) for model, history in zip(local, histories)]
 
-            following, reward_dict, terminated, truncated, _ = env.step(dict(zip(agents, actions)))
+            following, reward_dict, terminated, truncated, infos = env.step(dict(zip(agents, actions)))
+            # 单独记录实际运行成本，避免将无效动作处罚和终端残值计入经济性指标。
+            costs[:, episode] += [infos[name]["total_cost"] for name in agents]
             next_obs = list_by_agents(following, agents)
             reward = list_by_agents(reward_dict, agents)
             done = [bool(terminated[a] or truncated[a]) for a in agents]
@@ -189,6 +201,7 @@ def train_one(
                 break
 
         rewards[:, episode] *= 24 / (t + 1)
+        costs[:, episode] *= 24 / (t + 1)
         if algorithm == "CentralizedActor" and gate_steps:
             gate_episodes.append(episode + 1)
             gate_history.append(torch.stack(gate_steps).mean(dim=0).cpu().numpy())
@@ -211,16 +224,22 @@ def train_one(
             torch.save(model.actor.state_dict(), models / f"False_actor_{i}.pth")
             torch.save(model.critic.state_dict(), models / f"False_critic_{i}.pth")
     np.savez(directory / "rewards.npz", rewards=rewards)
+    np.savez(directory / "costs.npz", costs=costs)
     return rewards
 
 
 def main() -> None:
     """按同一数据区间和种子依次训练各组，保留逐组结果及绘图汇总文件。"""
     args = parse_args()
-    if not torch.cuda.is_available():
+    if args.threads is not None:
+        torch.set_num_threads(args.threads)
+    elif not torch.cuda.is_available():
         # 小型 GRU 和 MLP 频繁交替更新，限制 CPU 线程以减少并行调度开销。
         torch.set_num_threads(min(4, torch.get_num_threads()))
     presets = default_presets()
+    presets.env_kwargs["per_agent_kwargs"]["agent_3"].update(
+        eta_fc_e=args.eta_fc_e, eta_fc_heat=args.eta_fc_heat,
+    )
     presets.env_kwargs["rated_hydrogen_action"] = args.rated_hydrogen_action
     presets.algo_kwargs["batch_size"] = args.batch_size
     data = ROOT / "data" / "IES_data"
