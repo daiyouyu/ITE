@@ -178,9 +178,9 @@ class StructuredCentralizedActor(nn.Module):
             modules.append(self.fusions[agent_index])
         return [parameter for module in modules for parameter in module.parameters()]
 
-    def _encode(self, obs: torch.Tensor, agent_index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_gru(self, obs: torch.Tensor, agent_index: int) -> torch.Tensor:
         """
-        根据本地观测和园区索引返回本地特征及对应的共享主干特征。
+        根据本地观测和园区索引返回独立 GRU 的末步隐藏状态。
 
         obs 支持单条 [D]、单步批次 [B, D] 和序列批次 [B, T, D]。
         每条序列只使用最后一步的隐藏状态，单条输入保留批次维。
@@ -199,7 +199,12 @@ class StructuredCentralizedActor(nn.Module):
         # 回放池中的批次样本相互独立，不能让 GRU 沿批次维传递隐藏状态。
         sequence = obs if obs.ndim == 3 else obs.reshape(-1, 1, obs.size(-1))
         _, hidden = self.head[agent_index](sequence)
-        local = self.local_norms[0 if self.shared_policy else agent_index](hidden[-1])
+        return hidden[-1]
+
+    def _encode(self, obs: torch.Tensor, agent_index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """单园区推理时分别返回归一化的本地和主干特征。"""
+        hidden = self._encode_gru(obs, agent_index)
+        local = self.local_norms[0 if self.shared_policy else agent_index](hidden)
         return local, self.shared_norm(self.backbone(local))
 
     def _decode(self, local: torch.Tensor, features: torch.Tensor, agent_index: int) -> torch.Tensor:
@@ -225,20 +230,34 @@ class StructuredCentralizedActor(nn.Module):
         仅保留各园区对自身编码的梯度，不改变前向使用的均值。
         """
         observations = torch.split(states, self.obs_dims, dim=-1)
-        if not self.global_context:
-            return [self(obs, i) for i, obs in enumerate(observations)]
-
-        encoded = [self._encode(obs, i) for i, obs in enumerate(observations)]
-        context = torch.stack([shared for _, shared in encoded], dim=0).mean(dim=0)
-        actions = []
-        for i, (local, shared) in enumerate(encoded):
-            features = context
+        hidden = [self._encode_gru(obs, i) for i, obs in enumerate(observations)]
+        # 统一为 [批次, 园区, 特征]，Linear 和 LayerNorm 仅作用于最后一维。
+        if self.shared_policy:
+            local = self.local_norms[0](torch.stack(hidden, dim=1))
+        else:
+            local = torch.stack([norm(h) for norm, h in zip(self.local_norms, hidden)], dim=1)
+        shared = self.shared_norm(self.backbone(local))
+        features = shared
+        if self.global_context:
+            context = shared.mean(dim=1, keepdim=True)
+            features = context.expand_as(shared)
             if isolate_local:
                 # 其他园区视为常量，当前园区对均值的导数仍为 1/N。
-                features = context.detach() + (shared - shared.detach()) / len(encoded)
-            action = self._decode(local, features, i)
-            actions.append(action.squeeze(0) if states.ndim == 1 else action)
-        return actions
+                features = context.detach() + (shared - shared.detach()) / len(hidden)
+
+        if self.shared_policy:
+            if self.fusions:
+                fusion = self.fusions[0]
+                features = fusion(local, features)
+                if not torch.is_grad_enabled() and local.size(0) == 1:
+                    self.last_gates[:] = fusion.last_gate.unbind(dim=0)
+            actions = [head(x) * self.max_action
+                       for head, x in zip(self.action_heads, features.unbind(dim=1))]
+        else:
+            actions = [self._decode(h, z, i) for i, (h, z) in enumerate(
+                zip(local.unbind(dim=1), features.unbind(dim=1))
+            )]
+        return [action.squeeze(0) for action in actions] if states.ndim == 1 else actions
 
 class Critic(nn.Module):
     """Centralized critic: input = concat(all_obs, all_actions)"""
