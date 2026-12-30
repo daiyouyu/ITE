@@ -1,5 +1,6 @@
 
 import json
+from dataclasses import asdict
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -10,6 +11,7 @@ from pathlib import Path
 
 #导入模型
 from flcore.Model import Critic, StructuredCentralizedActor
+from flcore.algorithm.storage_actions import StorageLimits
 
 
 def _project_gate_gradients(
@@ -70,6 +72,7 @@ class DDPGAgent:
         gate_projection: bool = True,
         global_context: bool = False,
         shared_policy: bool = False,
+        storage_limits: list[StorageLimits] | None = None,
     ):
         """
         初始化共享主干和多动作头，支持纯全局优化及旧版分层优化。
@@ -82,6 +85,7 @@ class DDPGAgent:
         gate_projection 控制是否逐园区消除门控全局梯度中与本地梯度冲突的分量。
         global_context 开启后在线和目标策略均使用跨园区均值，推理须提供联合观测。
         shared_policy 开启时共享归一化和门控，仅用全局 Q 联合优化全部 Actor 参数。
+        storage_limits 按园区顺序提供储能映射参数，None 保留原始动作。
         """
         if not 0 <= gate_global_weight <= 1:
             raise ValueError("gate_global_weight 必须在 [0, 1] 内")
@@ -130,6 +134,9 @@ class DDPGAgent:
             ]
 
         self.n_agents = len(resolved_obs_dims)
+        if storage_limits is not None and (len(storage_limits) != self.n_agents or max_action != 1):
+            raise ValueError("储能映射要求每园区一份配置且 max_action=1")
+        self.storage_limits = storage_limits
         self.obs_dims = tuple(resolved_obs_dims)
         self.action_dims = tuple(resolved_action_dims)
         self.global_critic = Critic(state_dim, action_dim).to(self.device)
@@ -162,7 +169,23 @@ class DDPGAgent:
         self, states: torch.Tensor, actor: StructuredCentralizedActor,
     ) -> torch.Tensor:
         """由在线或目标策略处理联合观测，按固定园区顺序拼接动作。"""
-        return torch.cat(actor.joint_actions(states), dim=-1)
+        return self._map_actions(states, torch.cat(actor.joint_actions(states), dim=-1))
+
+    def _map_actions(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """对联合批次按末帧映射一次，保留 Actor 反向传播路径。"""
+        if self.storage_limits is None:
+            return actions
+        obs = _last_frame(states).split(self.obs_dims, dim=-1)
+        parts = actions.split(self.action_dims, dim=-1)
+        return torch.cat([limit.map_action(x, u) for limit, x, u in
+                          zip(self.storage_limits, obs, parts)], dim=-1)
+
+    @torch.no_grad()
+    def map_exploration(self, state: np.ndarray, action: np.ndarray) -> np.ndarray:
+        """对单个联合窗口的随机或加噪动作映射，返回可直接执行和存入回放的动作。"""
+        states = torch.as_tensor(state, dtype=torch.float32).unsqueeze(0)
+        raw = torch.as_tensor(action, dtype=torch.float32).unsqueeze(0)
+        return self._map_actions(states, raw)[0].numpy()
 
     @torch.no_grad()
     def select_local_action(
@@ -177,7 +200,11 @@ class DDPGAgent:
         if explore:
             scale = self.expl_noise_std if noise_scale is None else float(noise_scale)
             action = action + np.random.normal(0, scale, size=action.shape)
-        return np.clip(action, -self.max_action, self.max_action).astype(np.float32)
+        action = np.clip(action, -self.max_action, self.max_action).astype(np.float32)
+        if self.storage_limits is not None:
+            frame = _last_frame(obs).reshape(-1).cpu()
+            return self.storage_limits[agent_index].map_action(frame, torch.from_numpy(action)).numpy()
+        return action
 
     @torch.no_grad()
     def select_action(
@@ -193,11 +220,13 @@ class DDPGAgent:
         """
         state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)  # (1, S)
         # Actor 的输出层已经包含 Tanh，此处不能再次压缩，否则动作范围会退化到约 [-0.76, 0.76]。
-        a = self._joint_actions(state_t, self.actor).cpu().numpy().flatten()
+        # 探索噪声必须在可行域映射之前加入，否则会再次产生不可执行的请求。
+        a = torch.cat(self.actor.joint_actions(state_t), dim=-1).cpu().numpy().flatten()
         if explore:
             actual_noise_scale = self.expl_noise_std if noise_scale is None else float(noise_scale)
             a = a + np.random.normal(0, actual_noise_scale, size=a.shape)
-        return np.clip(a, -self.max_action, self.max_action).astype(np.float32)
+        a = np.clip(a, -self.max_action, self.max_action).astype(np.float32)
+        return self.map_exploration(state, a) if self.storage_limits is not None else a
 
     def train(self) -> None:
         """拟合已启用的 Critic，再联合或分层更新 Actor；样本不足时跳过。"""
@@ -304,6 +333,9 @@ class DDPGAgent:
         """
         local_obs = torch.split(states, self.obs_dims, dim=-1)
         actions = self.actor.joint_actions(states, isolate_local=True)
+        if self.storage_limits is not None:
+            actions = [limit.map_action(_last_frame(obs), action) for limit, obs, action in
+                       zip(self.storage_limits, local_obs, actions)]
         weight = self.gate_global_weight
         if weight:
             # 每个门控只影响本园区动作，一次联合求导即可取得各自的偏导。
@@ -376,7 +408,8 @@ class DDPGAgent:
         torch.save(self.global_critic.state_dict(), save_dir / "global_critic.pth")
         # 两种上下文模式的权重形状完全相同，仅凭 state_dict 无法判断推理路径。
         (save_dir / "actor_config.json").write_text(
-            json.dumps({"global_context": self.actor.global_context, "shared_policy": self.shared_policy}),
+            json.dumps({"global_context": self.actor.global_context, "shared_policy": self.shared_policy,
+                        "storage_limits": [asdict(limit) for limit in self.storage_limits or []]}),
             encoding="utf-8"
         )
 
@@ -391,6 +424,7 @@ class DDPGAgent:
         if config.get("shared_policy", False) != self.shared_policy:
             raise ValueError("模型结构不匹配，请按 actor_config.json 的 shared_policy 初始化 DDPGAgent")
         self.actor.global_context = self.actor_target.global_context = config.get("global_context", False)
+        self.storage_limits = [StorageLimits(**spec) for spec in config.get("storage_limits", [])] or None
         self.actor.load_state_dict(
             torch.load(save_dir / "actor.pth", map_location=self.device, weights_only=True)
         )

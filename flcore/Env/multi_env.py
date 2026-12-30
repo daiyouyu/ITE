@@ -60,6 +60,7 @@ class BatteryEnvSingle(gym.Env):
                  compact_actions: bool = False,
                  tpb_enabled: bool = True,
                  hb_enabled: bool = True,
+                 rated_hydrogen_action: bool = False,
                  ):
         super().__init__()
         self.dt = float(dt_hours)
@@ -80,6 +81,7 @@ class BatteryEnvSingle(gym.Env):
         self.h2_soc_init = float(h2_soc_init)
         self.h2_operating_cost = float(h2_operating_cost_per_MWh)
         self.h2_ramp = float(h2_ramp_MW_per_hour)
+        self.rated_hydrogen_action = rated_hydrogen_action
         self.terminal_electricity_value = float(terminal_electricity_value_per_MWh)
         self.hydrogen_invalid_action_cost_per_MWh = float(hydrogen_invalid_action_cost_per_MWh)
         if not all(np.isfinite(v) and v > 0 for v in (self.E_h2, self.P_el_max, self.P_fc_max)):
@@ -405,7 +407,7 @@ class BatteryEnvSingle(gym.Env):
         if not np.isfinite(action):
             raise ValueError("氢储能动作必须为有限数值")
         requested_power = action * (self.P_fc_max if action >= 0 else self.P_el_max)
-        if self.storage_type == "hydrogen":
+        if self.storage_type == "hydrogen" and not self.rated_hydrogen_action:
             requested_power *= 4  # 保持原园区 4 的历史实验口径。
         # 氢系统含气体、热管理和辅助设备；按系统级爬坡假设限制相邻小时出力变化。
         # 有符号功率跨过零点时也受相同约束，电池则不施加这一限制。
