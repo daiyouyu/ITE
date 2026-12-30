@@ -18,6 +18,7 @@ if not __package__ and str(ROOT) not in sys.path:
 
 from flcore.Env.multi_env import MultiBatteryCoordinator
 from flcore.algorithm.DDPG import DDPGAgent
+from flcore.algorithm.storage_actions import StorageLimits
 from flcore.algorithm.MADDPG import MADDPG
 from flcore.train.train_common import (
     Presets, default_presets, flatten_actions, flatten_obs, infer_dims,
@@ -57,6 +58,10 @@ def parse_args() -> argparse.Namespace:
                         help="CentralizedActor 默认使用跨园区平均特征，--no-global-context 恢复本地特征")
     parser.add_argument("--shared-policy", action=argparse.BooleanOptionalAction, default=True,
                         help="默认共享归一化与门控并只用全局 Q，--no-shared-policy 恢复旧版分层优化")
+    parser.add_argument("--storage-mapping", action=argparse.BooleanOptionalAction, default=None,
+                        help="CentralizedActor 纯全局模式默认映射储能动作，关闭可复现 V5")
+    parser.add_argument("--rated-hydrogen-action", action="store_true",
+                        help="氢储能按额定功率执行，开启映射时自动启用，适用于本次所有算法")
     parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction,
                         help="仅旧版使用，默认按园区投影冲突的门控梯度")
     parser.add_argument("--gate-global-weight", type=float,
@@ -65,6 +70,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, help="指定新实验目录，默认按时间戳建目录")
     args = parser.parse_args()
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if args.storage_mapping is None:
+        args.storage_mapping = args.shared_policy and "CentralizedActor" in args.algorithms
+    if args.storage_mapping:
+        args.rated_hydrogen_action = True
     if args.shared_policy and (args.gate_projection is not None or args.gate_global_weight is not None):
         parser.error("门控梯度投影和混合权重仅适用于 --no-shared-policy")
     if args.gate_global_weight is None:
@@ -102,12 +111,13 @@ def train_one(
     params = presets.algo_kwargs
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if algorithm == "CentralizedActor":
+        limits = [StorageLimits.from_env(env.envs[a]) for a in agents] if args.storage_mapping else None
         shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
                            action_dims=action_dims, use_gating=args.gating,
                            use_layer_norm=args.layer_norm,
                            gate_global_weight=args.gate_global_weight,
                            gate_projection=args.gate_projection, global_context=args.global_context,
-                           shared_policy=args.shared_policy, **params)
+                           shared_policy=args.shared_policy, storage_limits=limits, **params)
         splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
@@ -140,6 +150,8 @@ def train_one(
             noise = 0.3 * (1 - steps / max(1, args.epochs * env.T - 1))
             if steps < presets.noise_warmup_steps:
                 actions = [env.action_spaces[name].sample() for name in agents]
+                if algorithm == "CentralizedActor" and args.storage_mapping:
+                    actions = np.split(shared.map_exploration(window, flatten_actions(actions)), splits)
             elif algorithm == "CentralizedActor":
                 actions = np.split(shared.select_action(window, noise_scale=noise), splits)
                 if args.gating:
@@ -209,6 +221,7 @@ def main() -> None:
         # 小型 GRU 和 MLP 频繁交替更新，限制 CPU 线程以减少并行调度开销。
         torch.set_num_threads(min(4, torch.get_num_threads()))
     presets = default_presets()
+    presets.env_kwargs["rated_hydrogen_action"] = args.rated_hydrogen_action
     presets.algo_kwargs["batch_size"] = args.batch_size
     data = ROOT / "data" / "IES_data"
     series, *_ = load_series_split(
