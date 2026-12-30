@@ -60,7 +60,10 @@ def parse_args() -> argparse.Namespace:
                         help="CentralizedActor 默认使用跨园区平均特征，--no-global-context 恢复本地特征")
     parser.add_argument("--shared-policy", action=argparse.BooleanOptionalAction, default=True,
                         help="默认共享归一化与门控并只用全局 Q，--no-shared-policy 恢复旧版分层优化")
-    parser.add_argument("--storage-mapping", action=argparse.BooleanOptionalAction, default=None,
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--storage-clip", action="store_true",
+                         help="仅裁剪越界储能指令，Actor 更新时使用直通梯度")
+    storage.add_argument("--storage-mapping", action=argparse.BooleanOptionalAction, default=None,
                         help="CentralizedActor 纯全局模式默认映射储能动作，关闭可复现 V5")
     parser.add_argument("--rated-hydrogen-action", action="store_true",
                         help="氢储能按额定功率执行，开启映射时自动启用，适用于本次所有算法")
@@ -81,8 +84,10 @@ def parse_args() -> argparse.Namespace:
     # 园区4电负荷高于热负荷，仅调整电热分配，保持燃料电池总效率不变。
     args.eta_fc_heat = round(0.90 - args.eta_fc_e, 12)
     if args.storage_mapping is None:
-        args.storage_mapping = args.shared_policy and "CentralizedActor" in args.algorithms
-    if args.storage_mapping:
+        args.storage_mapping = not args.storage_clip and args.shared_policy and "CentralizedActor" in args.algorithms
+    if args.storage_clip and "CentralizedActor" not in args.algorithms:
+        parser.error("--storage-clip 仅适用于 CentralizedActor")
+    if args.storage_mapping or args.storage_clip:
         args.rated_hydrogen_action = True
     if args.shared_policy and (args.gate_projection is not None or args.gate_global_weight is not None):
         parser.error("门控梯度投影和混合权重仅适用于 --no-shared-policy")
@@ -128,7 +133,9 @@ def train_one(
     params = presets.algo_kwargs
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if algorithm == "CentralizedActor":
-        limits = [StorageLimits.from_env(env.envs[a]) for a in agents] if args.storage_mapping else None
+        limits = None
+        if args.storage_mapping or args.storage_clip:
+            limits = [StorageLimits.from_env(env.envs[a], clip=args.storage_clip) for a in agents]
         shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
                            action_dims=action_dims, use_gating=args.gating,
                            use_layer_norm=args.layer_norm,
@@ -173,7 +180,7 @@ def train_one(
             noise = 0.3 * (1 - steps / max(1, args.epochs * env.T - 1))
             if steps < presets.noise_warmup_steps:
                 actions = [env.action_spaces[name].sample() for name in agents]
-                if algorithm == "CentralizedActor" and args.storage_mapping:
+                if algorithm == "CentralizedActor" and shared.storage_limits is not None:
                     actions = np.split(shared.map_exploration(window, flatten_actions(actions)), splits)
             elif algorithm == "CentralizedActor":
                 actions = np.split(shared.select_action(window, noise_scale=noise), splits)

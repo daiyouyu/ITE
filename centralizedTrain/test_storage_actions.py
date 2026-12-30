@@ -28,16 +28,34 @@ class StorageActionTest(unittest.TestCase):
         torch.testing.assert_close(hydrogen.map_action(obs, raw)[:, 0],
                                    torch.tensor([0., 0., 0.75, -0.75]))
 
+    def test_clip_gradient(self) -> None:
+        """合法指令保持原值，越界指令按方向裁剪，两个区域都能传递梯度。"""
+        obs = torch.zeros(4, 9)
+        obs[:, -1] = torch.tensor([0.1, 0.9, 0.5, 0.5])
+        obs[2:, 4] = torch.tensor([0.5, -0.75])
+        raw = torch.tensor([[0.8], [-0.8], [0.7], [-0.2]], requires_grad=True)
+        hydrogen = StorageLimits(0, 4, 2, 0.1, 0.9, 50, 30, 1, clip=True)
+        clipped = hydrogen.map_action(obs, raw)
+        torch.testing.assert_close(clipped[:, 0], torch.tensor([0., 0., 0.7, -0.5]))
+        clipped.sum().backward()
+        torch.testing.assert_close(raw.grad, torch.ones_like(raw))
+
     def test_environment(self) -> None:
+        self._check_environment(clip=False)
+
+    def test_clip_environment(self) -> None:
+        self._check_environment(clip=True)
+
+    def _check_environment(self, clip: bool) -> None:
         """连续满功率、反向、随机及策略探索后，核对回放动作与实际执行功率。"""
         data = Path(__file__).resolve().parents[1] / "data" / "IES_data"
         series, *_ = load_series_split(data / "G_demand.csv", data / "H_demand.csv",
                                        train_days=1, test_days=0, train_start_date="2019-01-01")
         env = MultiBatteryCoordinator(series, rated_hydrogen_action=True, **default_presets().env_kwargs)
         self.addCleanup(env.close)
-        limits = [StorageLimits.from_env(env.envs[name]) for name in env.agents]
+        limits = [StorageLimits.from_env(env.envs[name], clip=clip) for name in env.agents]
         options = dict(state_dim=36, action_dim=24, obs_dims=[9]*4, action_dims=[6]*4,
-                       shared_policy=True, global_context=True, device="cpu")
+                       shared_policy=not clip, global_context=True, device="cpu")
         agent = DDPGAgent(storage_limits=limits, **options)
         rng = np.random.default_rng(5)
         for mode in range(3):
@@ -57,7 +75,9 @@ class StorageActionTest(unittest.TestCase):
                 for info in infos.values():
                     self.assertLess(info["battery_invalid_MWh"] + info["hydrogen_invalid_MWh"], 1e-5)
                 power = infos["agent_3"]["h2_signed_power_MW"]
-                self.assertLessEqual(abs(power - previous), 1.500001)
+                # 直接裁剪遵循环境的单步约束，储量耗尽时设备可强制停机。
+                if not clip:
+                    self.assertLessEqual(abs(power - previous), 1.500001)
                 self.assertLessEqual(abs(power), 3.000001)
                 previous = power
                 following = np.vstack((window[1:], flatten_obs(list(obs.values()))))
