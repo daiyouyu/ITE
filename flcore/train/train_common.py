@@ -85,7 +85,7 @@ def default_presets(*, compact_actions: bool = False) -> Presets:
             "agent_3": {"storage_type": "hydrogen", "es_enabled": False,
                         "E_h2_MWh": 72.0, "P_el_max_MW": 3.0, "P_fc_max_MW": 3.0,
                         "h2_ramp_MW_per_hour": 1.5,
-                        "eta_el": 0.70, "eta_fc_e": 0.50, "eta_fc_heat": 0.30,
+                        "eta_el": 0.80, "eta_fc_e": 0.75, "eta_fc_heat": 0.15,
                         "h2_soc_min": 0.10, "h2_soc_max": 0.90, "h2_soc_init": 0.10,
                         "h2_operating_cost_per_MWh": 5.0,
                         "hydrogen_invalid_action_cost_per_MWh": 400.0,

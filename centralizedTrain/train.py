@@ -67,8 +67,9 @@ def parse_args() -> argparse.Namespace:
                         help="CentralizedActor 纯全局模式默认映射储能动作，关闭可复现 V5")
     parser.add_argument("--rated-hydrogen-action", action="store_true",
                         help="氢储能按额定功率执行，开启映射时自动启用，适用于本次所有算法")
+    parser.add_argument("--eta-el", type=float, default=0.80, help="园区4电解槽制氢效率")
     parser.add_argument("--eta-fc-e", type=float, default=0.75,
-                        help="园区4燃料电池发电效率，余热效率为 0.90 减去该值，原配置传 0.50")
+                        help="园区4燃料电池发电效率，余热效率为 0.90 减去该值")
     parser.add_argument("--gate-projection", action=argparse.BooleanOptionalAction,
                         help="仅旧版使用，默认按园区投影冲突的门控梯度")
     parser.add_argument("--gate-global-weight", type=float,
@@ -79,9 +80,11 @@ def parse_args() -> argparse.Namespace:
     if args.threads is not None and args.threads < 1:
         parser.error("--threads 必须为正整数")
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if not 0 < args.eta_el <= 1:
+        parser.error("--eta-el 必须在 (0, 1] 内")
     if not 0 < args.eta_fc_e <= 0.80:
         parser.error("--eta-fc-e 必须在 (0, 0.80] 内")
-    # 园区4电负荷高于热负荷，仅调整电热分配，保持燃料电池总效率不变。
+    # 园区4燃料电池总效率固定为 90%，默认发电 75%、余热回收 15%。
     args.eta_fc_heat = round(0.90 - args.eta_fc_e, 12)
     if args.storage_mapping is None:
         args.storage_mapping = not args.storage_clip and args.shared_policy and "CentralizedActor" in args.algorithms
@@ -269,7 +272,7 @@ def main() -> None:
         torch.set_num_threads(min(4, torch.get_num_threads()))
     presets = default_presets()
     presets.env_kwargs["per_agent_kwargs"]["agent_3"].update(
-        eta_fc_e=args.eta_fc_e, eta_fc_heat=args.eta_fc_heat,
+        eta_el=args.eta_el, eta_fc_e=args.eta_fc_e, eta_fc_heat=args.eta_fc_heat,
     )
     presets.env_kwargs["rated_hydrogen_action"] = args.rated_hydrogen_action
     presets.algo_kwargs["batch_size"] = args.batch_size

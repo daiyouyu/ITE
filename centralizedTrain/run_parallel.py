@@ -42,8 +42,9 @@ def parse_args() -> argparse.Namespace:
     seeds.add_argument("--seeds", nargs="+", type=int, help="各方案共用的种子列表，例如 0 1 2 3")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--seq-len", "--sequence-length", type=int, default=8)
+    parser.add_argument("--eta-el", type=float, default=0.80, help="园区4电解槽制氢效率")
     parser.add_argument("--eta-fc-e", type=float, default=0.75,
-                        help="三组统一发电效率，余热效率为 0.90 减去该值")
+                        help="各方案统一发电效率，余热效率为 0.90 减去该值")
     parser.add_argument("--output", type=Path, help="指定新的实验目录")
     parser.add_argument("--dry-run", action="store_true", help="仅打印训练命令，不启动训练")
     args = parser.parse_args()
@@ -57,6 +58,8 @@ def parse_args() -> argparse.Namespace:
         args.threads = min(4, max(1, (os.cpu_count() or 1) // args.workers))
     if any(not 0 <= seed < 2**32 for seed in args.seeds):
         parser.error("每个随机种子必须在 0 到 2^32-1 之间")
+    if not 0 < args.eta_el <= 1:
+        parser.error("--eta-el 必须在 (0, 1] 内")
     if args.threads < 1 or not 0 < args.eta_fc_e <= 0.80:
         parser.error("请检查线程数和燃料电池效率")
     return args
@@ -67,7 +70,7 @@ def command_for(name: str, args: argparse.Namespace, output: Path, seed: int) ->
     return [
         sys.executable, "-u", str(ROOT / "centralizedTrain" / "train.py"),
         "--run", "CentralizedActor", "--output", str(output / name),
-        "--rated-hydrogen-action", "--eta-fc-e", str(args.eta_fc_e),
+        "--rated-hydrogen-action", "--eta-el", str(args.eta_el), "--eta-fc-e", str(args.eta_fc_e),
         "--epochs", str(args.epochs), "--train-date", args.train_date,
         "--train-days", str(args.train_days), "--seed", str(seed),
         "--batch-size", str(args.batch_size), "--seq-len", str(args.seq_len),
