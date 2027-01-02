@@ -35,6 +35,31 @@ class Actor(nn.Module):
         out = self.foot(out)
         return out
 
+class CentralizedGRUActor(nn.Module):
+    """C-DDPG 基线，按时间步编码所有园区的联合观测，直接输出联合动作。"""
+
+    def __init__(self, state_dim: int, action_dim: int, max_action: float = 1.0):
+        super().__init__()
+        self.max_action = max_action
+        self.gru = nn.GRU(state_dim, 256, batch_first=True)
+        self.policy = nn.Sequential(
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 128), nn.ReLU(),
+            nn.Linear(128, action_dim), nn.Tanh(),
+        )
+
+    def forward(self, states: torch.Tensor) -> torch.Tensor:
+        """输入 [B,T,S]，返回 [B,A]。单帧 [S] 或 [B,S] 按长度 1 处理。"""
+        if states.ndim not in (1, 2, 3) or states.shape[-1] != self.gru.input_size:
+            raise ValueError(f"联合观测应具有 {self.gru.input_size} 个特征，实际为 {states.shape}")
+        if states.ndim < 3:
+            states = states.reshape(-1, 1, self.gru.input_size)
+        if not states.size(1):
+            raise ValueError("联合观测序列不能为空")
+        _, hidden = self.gru(states)
+        return self.policy(hidden[-1]) * self.max_action
+
+
 class GRU_Actor(nn.Module):
     def __init__(self, 
                  obs_dim, 

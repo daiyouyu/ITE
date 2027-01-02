@@ -1,4 +1,4 @@
-"""用线程池调度独立训练进程，统一比较三个 CentralizedActor 方案。"""
+"""并行运行结构化集中策略和 C-DDPG 基线，支持多随机种子。"""
 
 import argparse
 import json
@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 V1_FLAGS = ["--no-shared-policy", "--gate-global-weight", "0", "--no-gate-projection"]
 BASELINE = "V1-Baseline"
 PRESETS = {
+    "C-DDPG": ["--no-storage-mapping"],
     BASELINE: [*V1_FLAGS, "--no-global-context", "--no-storage-mapping"],
     "V7": [*V1_FLAGS, "--no-global-context", "--storage-clip"],
     "V8": [*V1_FLAGS, "--global-context", "--storage-clip"],
@@ -30,6 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     names = {name.upper(): name for name in PRESETS}
     names["V1"] = BASELINE
+    names["CDDPG"] = names["CENTRALIZEDDDPG"] = "C-DDPG"
     parser.add_argument("--run", nargs="+", type=lambda name: names.get(name.upper(), name),
                         choices=PRESETS, default=[BASELINE, "V7", "V8"])
     parser.add_argument("--workers", "-w", type=int, default=3, help="所有种子合计的并发训练进程上限")
@@ -69,7 +71,8 @@ def command_for(name: str, args: argparse.Namespace, output: Path, seed: int) ->
     """构造单方案命令，显式统一氢储能倍率、效率和训练条件。"""
     return [
         sys.executable, "-u", str(ROOT / "centralizedTrain" / "train.py"),
-        "--run", "CentralizedActor", "--output", str(output / name),
+        "--run", "C-DDPG" if name == "C-DDPG" else "CentralizedActor",
+        "--output", str(output / name),
         "--rated-hydrogen-action", "--eta-el", str(args.eta_el), "--eta-fc-e", str(args.eta_fc_e),
         "--epochs", str(args.epochs), "--train-date", args.train_date,
         "--train-days", str(args.train_days), "--seed", str(seed),
@@ -106,7 +109,7 @@ def run_one(name: str, args: argparse.Namespace, output: Path, seed: int) -> tup
                 estimating = ready
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, command)
-    folder = output / name / "CentralizedActor"
+    folder = output / name / ("C-DDPG" if name == "C-DDPG" else "CentralizedActor")
     with np.load(folder / "rewards.npz") as rewards, np.load(folder / "costs.npz") as costs:
         return rewards["rewards"], costs["costs"]
 

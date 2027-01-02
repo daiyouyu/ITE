@@ -1,4 +1,4 @@
-"""四园区共享主干、MADDPG 和独立 GRU-DDPG 对比训练。"""
+"""四园区共享主干、C-DDPG、MADDPG 和独立 GRU-DDPG 对比训练。"""
 
 import argparse
 import json
@@ -28,7 +28,7 @@ from flcore.train.train_common import (
 from single_run.gru_ddpg import GRUDDPG
 
 
-ALGORITHMS = ("CentralizedActor", "MADDPG", "IndependentGRU")
+ALGORITHMS = ("CentralizedActor", "MADDPG", "IndependentGRU", "C-DDPG")
 RESULT_ROOT = ROOT / "result" / "CentralizedActor"
 
 
@@ -36,6 +36,8 @@ def algorithm_name(value: str) -> str:
     """统一命令行算法名，兼容单园区入口的 GRU-DDPG 写法。"""
     if value.lower() in ("gru", "gru-ddpg"):
         return "IndependentGRU"
+    if value.lower() in ("cddpg", "centralizedddpg"):
+        return "C-DDPG"
     return next((name for name in ALGORITHMS if name.lower() == value.lower()), value)
 
 
@@ -51,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=int, help="单个训练进程的 PyTorch CPU 线程数")
     parser.add_argument("--sequence-length", "--seq-len", type=int, default=8,
-                        help="两个 GRU 模型共用的历史步数")
+                        help="各 GRU 模型共用的历史步数")
     parser.add_argument("--gating", action=argparse.BooleanOptionalAction, default=True,
                         help="CentralizedActor 默认使用自适应残差门控")
     parser.add_argument("--layer-norm", action=argparse.BooleanOptionalAction, default=True,
@@ -80,6 +82,12 @@ def parse_args() -> argparse.Namespace:
     if args.threads is not None and args.threads < 1:
         parser.error("--threads 必须为正整数")
     args.algorithms = list(dict.fromkeys(args.algorithms or ALGORITHMS))
+    if "C-DDPG" in args.algorithms:
+        args.rated_hydrogen_action = True
+        if "CentralizedActor" not in args.algorithms:
+            if args.storage_mapping or args.storage_clip:
+                parser.error("C-DDPG 基线保留储能越界处罚，不支持储能映射或裁剪")
+            args.gating = args.layer_norm = args.global_context = False
     if not 0 < args.eta_el <= 1:
         parser.error("--eta-el 必须在 (0, 1] 内")
     if not 0 < args.eta_fc_e <= 0.80:
@@ -135,7 +143,13 @@ def train_one(
         env.action_spaces[name].seed(args.seed + i)
     params = presets.algo_kwargs
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if algorithm == "CentralizedActor":
+    joint = algorithm in ("CentralizedActor", "C-DDPG")
+    if joint:
+        splits = np.cumsum(action_dims)[:-1]
+    if algorithm == "C-DDPG":
+        shared = DDPGAgent(sum(obs_dims), sum(action_dims), obs_dims=obs_dims,
+                           action_dims=action_dims, joint_gru=True, **params)
+    elif algorithm == "CentralizedActor":
         limits = None
         if args.storage_mapping or args.storage_clip:
             limits = [StorageLimits.from_env(env.envs[a], clip=args.storage_clip) for a in agents]
@@ -145,7 +159,6 @@ def train_one(
                            gate_global_weight=args.gate_global_weight,
                            gate_projection=args.gate_projection, global_context=args.global_context,
                            shared_policy=args.shared_policy, storage_limits=limits, **params)
-        splits = np.cumsum(action_dims)[:-1]
     elif algorithm == "MADDPG":
         # 沿用 train_maddpg 的市场价格共享设定，不做联邦聚合。
         multi = MADDPG(obs_dims, action_dims, bounds, shared_obs_indices=[-2], **params)
@@ -173,7 +186,7 @@ def train_one(
         full_update = steps >= max(args.batch_size, presets.noise_warmup_steps)
         obs_dict, _ = env.reset()
         obs = list_by_agents(obs_dict, agents)
-        if algorithm == "CentralizedActor":
+        if joint:
             window = np.repeat(flatten_obs(obs)[None, :], args.sequence_length, axis=0)
             gate_steps: list[torch.Tensor] = []
         elif algorithm == "IndependentGRU":
@@ -185,9 +198,9 @@ def train_one(
                 actions = [env.action_spaces[name].sample() for name in agents]
                 if algorithm == "CentralizedActor" and shared.storage_limits is not None:
                     actions = np.split(shared.map_exploration(window, flatten_actions(actions)), splits)
-            elif algorithm == "CentralizedActor":
+            elif joint:
                 actions = np.split(shared.select_action(window, noise_scale=noise), splits)
-                if args.gating:
+                if algorithm == "CentralizedActor" and args.gating:
                     # 只统计实际调用策略的时刻，随机预热没有对应的门值。
                     gate_steps.append(torch.stack(shared.actor.last_gates))
             elif algorithm == "MADDPG":
@@ -202,7 +215,7 @@ def train_one(
             reward = list_by_agents(reward_dict, agents)
             done = [bool(terminated[a] or truncated[a]) for a in agents]
 
-            if algorithm == "CentralizedActor":
+            if joint:
                 # 新建窗口，避免后续滚动改变已写入回放池的历史。
                 next_window = np.concatenate((window[1:], flatten_obs(next_obs)[None, :]))
                 shared.add_to_replay_buffer(window, flatten_actions(actions), reward, next_window, all(done))
@@ -243,7 +256,7 @@ def train_one(
               f"已用 {format_duration(now - started)} 预计剩余 {eta}", flush=True)
 
     models = directory / "models"
-    if algorithm == "CentralizedActor":
+    if joint:
         shared.save(str(models))
         if gate_history:
             # 逐特征均值为 [园区, 有策略动作的回合, 特征]，回合号从 1 开始。

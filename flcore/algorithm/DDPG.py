@@ -10,7 +10,7 @@ from collections import deque  # 导入双端队列，用于实现经验回放�
 from pathlib import Path
 
 #导入模型
-from flcore.Model import Critic, StructuredCentralizedActor
+from flcore.Model import CentralizedGRUActor, Critic, StructuredCentralizedActor
 from flcore.algorithm.storage_actions import StorageLimits
 
 
@@ -73,6 +73,7 @@ class DDPGAgent:
         global_context: bool = False,
         shared_policy: bool = False,
         storage_limits: list[StorageLimits] | None = None,
+        joint_gru: bool = False,
     ):
         """
         初始化共享主干和多动作头，支持纯全局优化及旧版分层优化。
@@ -86,9 +87,15 @@ class DDPGAgent:
         global_context 开启后在线和目标策略均使用跨园区均值，推理须提供联合观测。
         shared_policy 开启时共享归一化和门控，仅用全局 Q 联合优化全部 Actor 参数。
         storage_limits 按园区顺序提供储能映射参数，None 保留原始动作。
+        joint_gru 使用 C-DDPG 的单 GRU 和单动作头，仅通过全局 Critic 更新。
         """
         if not 0 <= gate_global_weight <= 1:
             raise ValueError("gate_global_weight 必须在 [0, 1] 内")
+        self.joint_gru = joint_gru
+        if joint_gru:
+            if storage_limits is not None:
+                raise ValueError("C-DDPG 使用原始储能动作，不支持储能映射")
+            shared_policy = True
         self.shared_policy = shared_policy
         self.gate_global_weight = gate_global_weight if use_gating and not shared_policy else 0.0
         self.gate_projection = gate_projection and not shared_policy
@@ -105,24 +112,18 @@ class DDPGAgent:
                 f"{sum(resolved_action_dims)} != {action_dim}"
             )
 
-        self.actor = StructuredCentralizedActor(
-            resolved_obs_dims,
-            resolved_action_dims,
-            max_action=max_action,
-            use_gating=use_gating,
-            use_layer_norm=use_layer_norm,
-            global_context=global_context,
-            shared_policy=shared_policy,
-        ).to(self.device)
-        self.actor_target = StructuredCentralizedActor(
-            resolved_obs_dims,
-            resolved_action_dims,
-            max_action=max_action,
-            use_gating=use_gating,
-            use_layer_norm=use_layer_norm,
-            global_context=global_context,
-            shared_policy=shared_policy,
-        ).to(self.device)
+        def build_actor() -> CentralizedGRUActor | StructuredCentralizedActor:
+            """在线策略和目标策略采用相同结构，各自持有独立参数。"""
+            if joint_gru:
+                return CentralizedGRUActor(state_dim, action_dim, max_action)
+            return StructuredCentralizedActor(
+                resolved_obs_dims, resolved_action_dims, max_action=max_action,
+                use_gating=use_gating, use_layer_norm=use_layer_norm,
+                global_context=global_context, shared_policy=shared_policy,
+            )
+
+        self.actor = build_actor().to(self.device)
+        self.actor_target = build_actor().to(self.device)
         self.actor_target.load_state_dict(self.actor.state_dict())
         if shared_policy:
             self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=lr_actor)
@@ -166,9 +167,11 @@ class DDPGAgent:
         self.batch_size = batch_size
 
     def _joint_actions(
-        self, states: torch.Tensor, actor: StructuredCentralizedActor,
+        self, states: torch.Tensor, actor: StructuredCentralizedActor | CentralizedGRUActor,
     ) -> torch.Tensor:
         """由在线或目标策略处理联合观测，按固定园区顺序拼接动作。"""
+        if isinstance(actor, CentralizedGRUActor):
+            return actor(states)
         return self._map_actions(states, torch.cat(actor.joint_actions(states), dim=-1))
 
     def _map_actions(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
@@ -193,6 +196,8 @@ class DDPGAgent:
         explore: bool = True, noise_scale: float | None = None,
     ) -> np.ndarray:
         """接收指定园区的单帧 [D] 或历史窗口 [T, D]，返回单个动作向量。"""
+        if self.joint_gru:
+            raise ValueError("C-DDPG 需要全部园区的联合观测，请调用 select_action")
         obs = torch.as_tensor(observation, dtype=torch.float32, device=self.device)
         if obs.ndim == 2:
             obs = obs.unsqueeze(0)
@@ -221,7 +226,8 @@ class DDPGAgent:
         state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)  # (1, S)
         # Actor 的输出层已经包含 Tanh，此处不能再次压缩，否则动作范围会退化到约 [-0.76, 0.76]。
         # 探索噪声必须在可行域映射之前加入，否则会再次产生不可执行的请求。
-        a = torch.cat(self.actor.joint_actions(state_t), dim=-1).cpu().numpy().flatten()
+        raw = self.actor(state_t) if self.joint_gru else torch.cat(self.actor.joint_actions(state_t), dim=-1)
+        a = raw.cpu().numpy().flatten()
         if explore:
             actual_noise_scale = self.expl_noise_std if noise_scale is None else float(noise_scale)
             a = a + np.random.normal(0, actual_noise_scale, size=a.shape)
@@ -408,7 +414,8 @@ class DDPGAgent:
         torch.save(self.global_critic.state_dict(), save_dir / "global_critic.pth")
         # 两种上下文模式的权重形状完全相同，仅凭 state_dict 无法判断推理路径。
         (save_dir / "actor_config.json").write_text(
-            json.dumps({"global_context": self.actor.global_context, "shared_policy": self.shared_policy,
+            json.dumps({"global_context": False if self.joint_gru else self.actor.global_context,
+                        "shared_policy": self.shared_policy, "joint_gru": self.joint_gru,
                         "storage_limits": [asdict(limit) for limit in self.storage_limits or []]}),
             encoding="utf-8"
         )
@@ -421,9 +428,12 @@ class DDPGAgent:
         config_path = save_dir / "actor_config.json"
         # 未保存模式的历史实验均使用本地特征。
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        if config.get("joint_gru", False) != self.joint_gru:
+            raise ValueError("模型结构不匹配，C-DDPG 需要 joint_gru=True")
         if config.get("shared_policy", False) != self.shared_policy:
             raise ValueError("模型结构不匹配，请按 actor_config.json 的 shared_policy 初始化 DDPGAgent")
-        self.actor.global_context = self.actor_target.global_context = config.get("global_context", False)
+        if not self.joint_gru:
+            self.actor.global_context = self.actor_target.global_context = config.get("global_context", False)
         self.storage_limits = [StorageLimits(**spec) for spec in config.get("storage_limits", [])] or None
         self.actor.load_state_dict(
             torch.load(save_dir / "actor.pth", map_location=self.device, weights_only=True)
